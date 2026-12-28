@@ -302,12 +302,14 @@ nonisolated enum ContainerRuntimeHooks {
             keychainNamespace: keychainNamespace,
             hostBundlePath: context.hostSnapshot.hostBundleURL.path
         )
+        Zsign.installGuestMetalHooks()
         Zsign.installGuestDead10ccFix()
     }
 
     /// Clears the active guest context so Foundation, preferences, Keychain, and dyld APIs
     /// immediately resolve back to SideCove's host sandbox.
     static func deactivate() {
+        Zsign.restoreGuestMetalHooks()
         Zsign.restoreGuestLowLevelHooks()
         Zsign.restoreGuestCookiesHook()
         Zsign.restoreGuestUserDefaultsHooks()

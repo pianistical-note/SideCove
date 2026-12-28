@@ -15,6 +15,14 @@ struct SettingsView: View {
 
     @State private var storageManager = StorageManager()
 
+    private var appVersion: String {
+        if let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           !shortVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return shortVersion
+        }
+        return "1.0"
+    }
+
     private var refreshRemindersLabel: String {
         if let cert = signingStore.activeCertificate, !cert.isExpired, !cert.ocspStatus.isRevoked {
             return "Certificate Expiration Reminders"
@@ -116,7 +124,7 @@ struct SettingsView: View {
 
                 Section {
                     LabeledContent("Build Variant", value: "SideCove Standard")
-                    LabeledContent("Version", value: "1.0")
+                    LabeledContent("Version", value: appVersion)
                 } header: {
                     Text("About")
                 }

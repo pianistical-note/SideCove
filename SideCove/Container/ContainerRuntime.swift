@@ -224,6 +224,9 @@ nonisolated enum ContainerCrashGuard {
                 if !crashInfos.isEmpty {
                     message += "\nCrash Info:\n" + crashInfos.prefix(4).joined(separator: "\n")
                 }
+                if let metalError = kv["metal_error"], !metalError.isEmpty {
+                    message += "\nMetal Error:\n\(metalError)"
+                }
                 let relevantFrames = frames.prefix(16)
                 if !relevantFrames.isEmpty {
                     message += "\nFrames:\n" + relevantFrames.joined(separator: "\n")

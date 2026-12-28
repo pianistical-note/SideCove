@@ -230,7 +230,10 @@ final class SigningStore {
                 }
             }
         }
-        return [host] + installedApps
+        let nonHostApps = installedApps.filter {
+            $0.bundleIdentifier.caseInsensitiveCompare(host.bundleIdentifier) != .orderedSame
+        }
+        return [host] + nonHostApps
     }
 
     func recordHostAppRefresh(
@@ -419,6 +422,11 @@ final class SigningStore {
     }
 
     func recordInstalledApp(_ app: InstalledApp, iconPNGData: Data?) {
+        if let hostBundleID = Bundle.main.bundleIdentifier,
+           app.bundleIdentifier.caseInsensitiveCompare(hostBundleID) == .orderedSame {
+            return
+        }
+
         var mutableApp = app
         if let iconPNGData, !inMemoryOnly, let iconsDir = appIconsDirectoryURL {
             do {
