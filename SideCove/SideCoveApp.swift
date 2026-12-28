@@ -32,13 +32,22 @@ struct SideCoveApp: App {
                 .onOpenURL { url in
                     tunnelVPNMonitor.handleIncomingURL(url)
                 }
+                .task {
+                    await sourceStore.recoverPendingSourcesIfNeeded()
+                    await sourceStore.refreshHiddenSourcesIfStale()
+                }
                 .onChange(of: scenePhase) { _, newPhase in
                     switch newPhase {
                     case .active:
                         ContainerStorage.ensureDirectoryStructure()
                         tunnelVPNMonitor.handleSceneDidBecomeActive()
+                        Task {
+                            await sourceStore.recoverPendingSourcesIfNeeded()
+                            await sourceStore.refreshHiddenSourcesIfStale()
+                        }
                     case .inactive, .background:
                         tunnelVPNMonitor.handleSceneDidLeaveForeground()
+                        sourceStore.flushPersistence()
                     @unknown default:
                         break
                     }

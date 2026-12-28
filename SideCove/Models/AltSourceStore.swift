@@ -9,24 +9,133 @@ import Foundation
 import Observation
 import Security
 
-/// Persists added AltSource repositories across three layers:
-/// 1. `Application Support/SideCove/repositories.json` (full cached feeds + URLs)
-/// 2. `UserDefaults` (container-level URL list fallback)
-/// 3. iOS Keychain (`kSecClassGenericPassword`, survives even app delete + reinstall from Xcode)
+/// Persists added AltSource repositories reliably across three layers:
+/// 1. `Application Support/SideCove/repositories.json` (full cached feeds, ordered URLs, hidden sources)
+/// 2. `UserDefaults` (container-level ordered URL list fallback)
+/// 3. iOS Keychain (`kSecClassGenericPassword`, survives app delete + reinstall)
+///
+/// Persistence is driven explicitly by mutations and armed only after initial load completes,
+/// preventing `@Observable` initializer assignments from ever overwriting stored state.
 @Observable
 final class AltSourceStore {
-    private struct PersistedEnvelope: Codable {
-        static let currentSchemaVersion = 2
+    // MARK: - Persistence Models
 
-        let schemaVersion: Int
-        let sourceURLs: [String]
-        let sources: [AltSource]
+    /// Decodes an array of elements while skipping individual corrupted entries so a single
+    /// schema mismatch never discards the rest of the cached repositories.
+    private struct LossyDecodableArray<Element: Decodable>: Decodable {
+        private struct AnyDecodable: Decodable {}
+
+        let elements: [Element]
+
+        init(from decoder: Decoder) throws {
+            var container = try decoder.unkeyedContainer()
+            var decoded: [Element] = []
+            while !container.isAtEnd {
+                if let element = try? container.decode(Element.self) {
+                    decoded.append(element)
+                } else {
+                    _ = try? container.decode(AnyDecodable.self)
+                }
+            }
+            self.elements = decoded
+        }
     }
 
-    /// Minimal envelope used to recover saved repository URLs even if a future app update
-    /// changes cached `AltSource` fields.
+    private struct PersistedEnvelope: Codable {
+        static let currentSchemaVersion = 3
+
+        let schemaVersion: Int
+        let hasInitialized: Bool
+        let savedSourceURLs: [String]
+        let sources: [AltSource]
+        let hiddenSources: [AltSource]
+
+        private enum CodingKeys: String, CodingKey {
+            case schemaVersion
+            case hasInitialized
+            case savedSourceURLs
+            case sourceURLs // Legacy v1/v2 key
+            case sources
+            case hiddenSources
+        }
+
+        init(
+            schemaVersion: Int,
+            hasInitialized: Bool,
+            savedSourceURLs: [String],
+            sources: [AltSource],
+            hiddenSources: [AltSource]
+        ) {
+            self.schemaVersion = schemaVersion
+            self.hasInitialized = hasInitialized
+            self.savedSourceURLs = savedSourceURLs
+            self.sources = sources
+            self.hiddenSources = hiddenSources
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+            self.hasInitialized = try container.decodeIfPresent(Bool.self, forKey: .hasInitialized) ?? true
+
+            if let modernURLs = try container.decodeIfPresent([String].self, forKey: .savedSourceURLs) {
+                self.savedSourceURLs = modernURLs
+            } else if let legacyURLs = try container.decodeIfPresent([String].self, forKey: .sourceURLs) {
+                self.savedSourceURLs = legacyURLs
+            } else {
+                self.savedSourceURLs = []
+            }
+
+            if let lossySources = try container.decodeIfPresent(LossyDecodableArray<AltSource>.self, forKey: .sources) {
+                self.sources = lossySources.elements
+            } else {
+                self.sources = []
+            }
+
+            if let lossyHidden = try container.decodeIfPresent(LossyDecodableArray<AltSource>.self, forKey: .hiddenSources) {
+                self.hiddenSources = lossyHidden.elements
+            } else {
+                self.hiddenSources = []
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(schemaVersion, forKey: .schemaVersion)
+            try container.encode(hasInitialized, forKey: .hasInitialized)
+            try container.encode(savedSourceURLs, forKey: .savedSourceURLs)
+            // Keep legacy key populated too for clean downgrade/migration resilience.
+            try container.encode(savedSourceURLs, forKey: .sourceURLs)
+            try container.encode(sources, forKey: .sources)
+            try container.encode(hiddenSources, forKey: .hiddenSources)
+        }
+    }
+
+    /// Minimal envelope used to recover saved repository URLs even if cached model fields change.
     private struct MinimalURLsEnvelope: Decodable {
-        let sourceURLs: [String]
+        let urls: [String]
+
+        private enum CodingKeys: String, CodingKey {
+            case savedSourceURLs
+            case sourceURLs
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            if let modern = try container.decodeIfPresent([String].self, forKey: .savedSourceURLs) {
+                self.urls = modern
+            } else if let legacy = try container.decodeIfPresent([String].self, forKey: .sourceURLs) {
+                self.urls = legacy
+            } else {
+                throw DecodingError.keyNotFound(
+                    CodingKeys.savedSourceURLs,
+                    DecodingError.Context(
+                        codingPath: decoder.codingPath,
+                        debugDescription: "Neither savedSourceURLs nor sourceURLs was present."
+                    )
+                )
+            }
+        }
     }
 
     private struct KeychainSnapshot: Codable {
@@ -41,25 +150,36 @@ final class AltSourceStore {
         static let keychainAccount = "saved-repositories-v1"
     }
 
-    var sources: [AltSource] {
-        didSet {
-            guard !isLoading, !inMemoryOnly else { return }
-            persist()
-        }
-    }
+    // MARK: - Observable State (No `didSet` persistence side effects)
 
-    private let inMemoryOnly: Bool
-    private let useKeychain: Bool
-    private let storageFileURL: URL?
-    private let userDefaults: UserDefaults
-    private var isLoading = false
-    private var isRefreshing = false
-    private var pendingRecoveryURLs: [String] = []
-    private var needsSchemaRefresh = false
+    private(set) var sources: [AltSource] = []
+
+    /// Internal hidden sources (such as SideCove's own GitHub Releases feed) that participate in
+    /// update checks without appearing in Today, Search, or the user's editable Sources list.
+    private(set) var hiddenSources: [AltSource] = []
+
+    /// Saved custom source URLs recovered from backup storage that are awaiting network re-fetch.
+    private(set) var pendingRecoveryURLs: [String] = []
+
+    // MARK: - Non-Observed Internals
+
+    @ObservationIgnored private let inMemoryOnly: Bool
+    @ObservationIgnored private let useKeychain: Bool
+    @ObservationIgnored private let storageFileURL: URL?
+    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private var isPersistenceArmed = false
+    @ObservationIgnored private var isRefreshing = false
+    @ObservationIgnored private var isRecoveringPendingSources = false
+    @ObservationIgnored private var isRefreshingHiddenSources = false
+    @ObservationIgnored private var lastHiddenSourceRefreshAt: Date?
+    @ObservationIgnored private var needsSchemaRefresh = false
+
+    // MARK: - Lifecycle
 
     init(
         inMemory: Bool = false,
         initialSources: [AltSource]? = nil,
+        initialHiddenSources: [AltSource] = [],
         storageFileURL: URL? = nil,
         userDefaults: UserDefaults = .standard,
         useKeychain: Bool? = nil
@@ -67,18 +187,22 @@ final class AltSourceStore {
         self.inMemoryOnly = inMemory
         self.userDefaults = userDefaults
         self.storageFileURL = storageFileURL ?? Self.defaultStorageFileURL()
-        // Default to Keychain backup for production persistence; disable in previews & isolated custom-path tests.
+        // Default to Keychain backup for production persistence; disable in previews & isolated custom-path instances.
         self.useKeychain = useKeychain ?? (!inMemory && storageFileURL == nil)
-        self.sources = []
 
         if inMemory {
             self.sources = initialSources ?? AltSource.defaultAddedSources
+            self.hiddenSources = initialHiddenSources
+            self.pendingRecoveryURLs = []
+            self.isPersistenceArmed = false
             return
         }
 
-        isLoading = true
-        loadFromDiskOrSeed()
-        isLoading = false
+        let shouldWriteBack = loadInitialStateFromStorage()
+        self.isPersistenceArmed = true
+        if shouldWriteBack {
+            saveState()
+        }
     }
 
     // MARK: - Queries & Update Discovery
@@ -87,22 +211,27 @@ final class AltSourceStore {
         AltSourceApp.collapse(sources.flatMap(\.apps))
     }
 
-    /// Searches all configured sources for a matching App ID with a strictly higher semantic version.
+    private var allUpdateApps: [AltSourceApp] {
+        AltSourceApp.collapse((sources + hiddenSources).flatMap(\.apps))
+    }
+
+    /// Searches all configured visible and hidden sources for a matching App ID with a strictly higher semantic version.
     func availableUpdate(
         forBundleIdentifier bundleIdentifier: String,
         teamID: String? = nil,
-        currentVersion: String
+        currentVersion: String,
+        isHostApp: Bool = false
     ) -> SourceAppUpdateMatch? {
         var bestMatch: (match: SourceAppUpdateMatch, semver: SemanticVersion)?
 
-        for sourceApp in allCollapsedApps {
+        func consider(_ sourceApp: AltSourceApp, lookupBundleID: String, lookupTeamID: String?) {
             guard let targetVersion = sourceApp.availableUpdateVersion(
-                forBundleIdentifier: bundleIdentifier,
-                teamID: teamID,
+                forBundleIdentifier: lookupBundleID,
+                teamID: lookupTeamID,
                 installedVersion: currentVersion
             ),
             let parsed = SemanticVersion(targetVersion.version) else {
-                continue
+                return
             }
 
             let candidate = SourceAppUpdateMatch(
@@ -118,6 +247,19 @@ final class AltSourceStore {
                 }
             } else {
                 bestMatch = (candidate, parsed)
+            }
+        }
+
+        for sourceApp in allUpdateApps {
+            consider(sourceApp, lookupBundleID: bundleIdentifier, lookupTeamID: teamID)
+        }
+
+        // Ensure SideCove's host app always matches its hidden GitHub Releases source even if
+        // sideloaded under a custom bundle identifier or without a Team ID in debug builds.
+        if isHostApp,
+           let sideCoveHiddenSource = hiddenSources.first(where: { $0.id == AltSource.sideCoveGitHubReleasesSourceID }) {
+            for sourceApp in sideCoveHiddenSource.apps {
+                consider(sourceApp, lookupBundleID: sourceApp.bundleIdentifier, lookupTeamID: nil)
             }
         }
 
@@ -147,6 +289,7 @@ final class AltSourceStore {
             $0.caseInsensitiveCompare(source.sourceURL) == .orderedSame
         }
         sources.append(source)
+        saveState()
     }
 
     func remove(at offsets: IndexSet) {
@@ -162,11 +305,21 @@ final class AltSourceStore {
             }
         }
         sources = updated
+        saveState()
     }
 
-    /// Re-fetches any saved custom repository URLs recovered from backup (e.g. after reinstall
-    /// or schema migration), keeping failed URLs queued so they are never lost offline.
+    /// Explicitly flushes the current source list and cached feeds to persistent storage.
+    func flushPersistence() {
+        saveState()
+    }
+
+    /// Re-fetches any saved custom repository URLs recovered from backup (e.g. after cache clear,
+    /// reinstall, or schema migration), keeping failed URLs queued so they are never lost offline.
     func recoverPendingSourcesIfNeeded() async {
+        guard !inMemoryOnly, !isRecoveringPendingSources else { return }
+        isRecoveringPendingSources = true
+        defer { isRecoveringPendingSources = false }
+
         if !pendingRecoveryURLs.isEmpty {
             let urlsToRecover = pendingRecoveryURLs
             var stillPending: [String] = []
@@ -184,8 +337,20 @@ final class AltSourceStore {
                 }
             }
 
-            // Preserve any URLs that failed to fetch (e.g. offline/timeout) for the next retry.
-            pendingRecoveryURLs = stillPending
+            // Preserve any URLs that failed to fetch (e.g. offline/timeout) for the next retry,
+            // plus any URLs that may have been queued while this task was awaiting network I/O.
+            let recoveredKeys = Set(recovered.map { $0.sourceURL.lowercased() })
+            let existingKeys = Set(sources.map { $0.sourceURL.lowercased() })
+            var nextPending = stillPending
+            for existingPending in pendingRecoveryURLs {
+                let key = existingPending.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !recoveredKeys.contains(key),
+                   !existingKeys.contains(key),
+                   !nextPending.contains(where: { $0.caseInsensitiveCompare(existingPending) == .orderedSame }) {
+                    nextPending.append(existingPending)
+                }
+            }
+            pendingRecoveryURLs = nextPending
 
             if !recovered.isEmpty {
                 var merged = sources
@@ -195,9 +360,9 @@ final class AltSourceStore {
                     merged.append(source)
                 }
                 sources = merged
-            } else if !inMemoryOnly {
-                persist()
             }
+
+            saveState()
         }
 
         if needsSchemaRefresh {
@@ -206,14 +371,45 @@ final class AltSourceStore {
         }
     }
 
-    /// Fetches fresh repository feeds for all added sources and merges results into the current
-    /// `sources` array without overwriting sources added or removed while refreshing.
+    /// Refreshes internal hidden update sources (e.g., SideCove's GitHub Releases feed).
+    func refreshHiddenSources(force: Bool = true) async {
+        guard !inMemoryOnly, !isRefreshingHiddenSources else { return }
+        if !force,
+           let lastRefresh = lastHiddenSourceRefreshAt,
+           Date().timeIntervalSince(lastRefresh) < 900 {
+            return
+        }
+
+        isRefreshingHiddenSources = true
+        defer { isRefreshingHiddenSources = false }
+
+        if let sideCoveReleaseSource = try? await AltSourceFetcher.fetchSideCoveGitHubReleasesSource() {
+            lastHiddenSourceRefreshAt = Date()
+            var updated = hiddenSources.filter { $0.id != AltSource.sideCoveGitHubReleasesSourceID }
+            updated.append(sideCoveReleaseSource)
+            hiddenSources = updated
+            saveState()
+        }
+    }
+
+    func refreshHiddenSourcesIfStale(maxAge: TimeInterval = 900) async {
+        guard !inMemoryOnly else { return }
+        if let lastRefresh = lastHiddenSourceRefreshAt,
+           Date().timeIntervalSince(lastRefresh) < maxAge {
+            return
+        }
+        await refreshHiddenSources(force: true)
+    }
+
+    /// Fetches fresh repository feeds for all added sources (plus hidden self-update sources)
+    /// and merges results into the current `sources` array without overwriting sources added or removed while refreshing.
     func refreshAll() async {
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
 
         await recoverPendingSourcesIfNeeded()
+        await refreshHiddenSources(force: true)
 
         let targets = sources.map { (id: $0.id, url: $0.sourceURL) }
         var fetchedByURL: [String: AltSource] = [:]
@@ -235,6 +431,7 @@ final class AltSourceStore {
             }
         }
         sources = merged
+        saveState()
     }
 
     /// Removes the cached `repositories.json` feed file from disk while keeping tracked repository
@@ -242,17 +439,16 @@ final class AltSourceStore {
     func clearDiskFeedCache() {
         guard !inMemoryOnly, let fileURL = storageFileURL else { return }
         let urls = allTrackedSourceURLs()
-        userDefaults.set(urls, forKey: StorageKeys.savedURLs)
-        userDefaults.set(true, forKey: StorageKeys.hasInitialized)
-        if useKeychain {
-            Self.saveToKeychain(KeychainSnapshot(initialized: true, urls: urls))
-        }
+        saveBackupURLs(urls)
         try? FileManager.default.removeItem(at: fileURL)
     }
 
-    // MARK: - Persistence
+    // MARK: - Persistence Implementation
 
     private static func defaultStorageFileURL() -> URL? {
+        if let internalRoot = ContainerStorage.internalRootURL {
+            return internalRoot.appendingPathComponent("repositories.json", isDirectory: false)
+        }
         guard let appSupport = FileManager.default.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
@@ -265,7 +461,7 @@ final class AltSourceStore {
             .appendingPathComponent("repositories.json", isDirectory: false)
     }
 
-    /// Combines currently loaded source URLs and any pending recovery URLs (deduplicated)
+    /// Combines currently loaded source URLs and any pending recovery URLs (deduplicated, preserving order)
     /// so custom repositories are never erased while waiting to be re-fetched.
     private func allTrackedSourceURLs() -> [String] {
         var seen: Set<String> = []
@@ -281,63 +477,94 @@ final class AltSourceStore {
         return result
     }
 
-    private func loadFromDiskOrSeed() {
+    /// Loads persisted sources from disk, UserDefaults, or Keychain — or seeds defaults on first launch.
+    /// Returns `true` if storage should be written back immediately once persistence is armed.
+    private func loadInitialStateFromStorage() -> Bool {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
         // 1. Primary load from Application Support/SideCove/repositories.json.
         if let fileURL = storageFileURL,
            FileManager.default.fileExists(atPath: fileURL.path),
-           let data = try? Data(contentsOf: fileURL) {
+           let data = try? Data(contentsOf: fileURL),
+           !data.isEmpty {
             if let envelope = try? decoder.decode(PersistedEnvelope.self, from: data) {
-                let loadedSources: [AltSource]
-                if envelope.schemaVersion < PersistedEnvelope.currentSchemaVersion {
-                    loadedSources = Self.backfillBuiltInNewsAppIDs(in: envelope.sources)
+                var loadedSources = envelope.sources
+                var requiresSave = false
+
+                if envelope.schemaVersion < 2 {
+                    loadedSources = Self.backfillBuiltInNewsAppIDs(in: loadedSources)
                     needsSchemaRefresh = true
-                } else {
-                    loadedSources = envelope.sources
+                    requiresSave = true
+                } else if envelope.schemaVersion < PersistedEnvelope.currentSchemaVersion {
+                    requiresSave = true
                 }
 
-                sources = loadedSources
-
-                // Re-queue any tracked sourceURLs that were not yet materialized in `sources`.
-                let loadedURLKeys = Set(loadedSources.map { $0.sourceURL.lowercased() })
-                pendingRecoveryURLs = envelope.sourceURLs.filter { url in
-                    !loadedURLKeys.contains(url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                // Re-queue any tracked savedSourceURLs that were not materialized in `loadedSources`
+                // (e.g., an entry skipped by lossy decoding or saved while offline).
+                let loadedURLKeys = Set(loadedSources.map {
+                    $0.sourceURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                })
+                let missingURLs = envelope.savedSourceURLs.filter { url in
+                    let normalized = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return !normalized.isEmpty && !loadedURLKeys.contains(normalized)
                 }
 
-                persist()
-                return
+                var hydratedMissing: [AltSource] = []
+                var deferredMissing: [String] = []
+                for rawURL in missingURLs {
+                    let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let recommended = AltSource.recommendedSources.first(where: {
+                        $0.sourceURL.caseInsensitiveCompare(trimmed) == .orderedSame
+                    }) {
+                        hydratedMissing.append(recommended)
+                        requiresSave = true
+                    } else {
+                        deferredMissing.append(trimmed)
+                    }
+                }
+
+                self.sources = loadedSources + hydratedMissing
+                self.hiddenSources = envelope.hiddenSources
+                self.pendingRecoveryURLs = deferredMissing
+
+                // Keep UserDefaults & Keychain backups synchronized if they lag behind disk.
+                let trackedURLs = allTrackedSourceURLs()
+                let storedDefaultsURLs = userDefaults.stringArray(forKey: StorageKeys.savedURLs)
+                if !userDefaults.bool(forKey: StorageKeys.hasInitialized) || storedDefaultsURLs != trackedURLs {
+                    requiresSave = true
+                }
+
+                return requiresSave
             }
 
-            // Schema-migration fallback: recover URLs from file if cached models changed.
+            // Schema-migration fallback: recover URLs from file even if cached models changed.
             if let minimal = try? decoder.decode(MinimalURLsEnvelope.self, from: data) {
-                hydrateRecoveredURLs(minimal.sourceURLs)
-                persist()
-                return
+                hydrateRecoveredURLs(minimal.urls)
+                return true
             }
         }
 
-        // 2. Fallback to UserDefaults URL list (survives app updates even if cache file is reset).
+        // 2. Fallback to UserDefaults URL list (survives disk cache clear or app update).
         if userDefaults.bool(forKey: StorageKeys.hasInitialized),
            let backupURLs = userDefaults.stringArray(forKey: StorageKeys.savedURLs) {
             hydrateRecoveredURLs(backupURLs)
-            persist()
-            return
+            return true
         }
 
-        // 3. Fallback to iOS Keychain (survives full app delete + reinstall from Xcode).
+        // 3. Fallback to iOS Keychain (survives full app delete + reinstall).
         if useKeychain,
            let keychainSnapshot = Self.loadFromKeychain(),
            keychainSnapshot.initialized {
             hydrateRecoveredURLs(keychainSnapshot.urls)
-            persist()
-            return
+            return true
         }
 
         // 4. First-ever launch: seed default repositories and persist immediately.
-        sources = AltSource.defaultAddedSources
-        persist()
+        self.sources = AltSource.defaultAddedSources
+        self.hiddenSources = []
+        self.pendingRecoveryURLs = []
+        return true
     }
 
     /// Backfills `appID` on cached built-in news items saved before schema v2.
@@ -402,23 +629,29 @@ final class AltSourceStore {
             }
         }
 
-        sources = hydrated
-        pendingRecoveryURLs = deferred
+        self.sources = hydrated
+        self.hiddenSources = []
+        self.pendingRecoveryURLs = deferred
     }
 
-    private func persist() {
-        let urls = allTrackedSourceURLs()
-
-        // Tier 2: Container UserDefaults backup.
+    private func saveBackupURLs(_ urls: [String]) {
         userDefaults.set(urls, forKey: StorageKeys.savedURLs)
         userDefaults.set(true, forKey: StorageKeys.hasInitialized)
 
-        // Tier 3: Keychain backup (survives uninstall + reinstall).
         if useKeychain {
             Self.saveToKeychain(KeychainSnapshot(initialized: true, urls: urls))
         }
+    }
 
-        // Tier 1: Atomic JSON file in Application Support.
+    private func saveState() {
+        guard isPersistenceArmed, !inMemoryOnly else { return }
+
+        let urls = allTrackedSourceURLs()
+
+        // Tier 2 & Tier 3: UserDefaults and Keychain backups.
+        saveBackupURLs(urls)
+
+        // Tier 1: Atomic JSON file in Application Support/SideCove/repositories.json.
         guard let fileURL = storageFileURL else { return }
 
         do {
@@ -431,8 +664,10 @@ final class AltSourceStore {
 
             let envelope = PersistedEnvelope(
                 schemaVersion: PersistedEnvelope.currentSchemaVersion,
-                sourceURLs: urls,
-                sources: sources
+                hasInitialized: true,
+                savedSourceURLs: urls,
+                sources: sources,
+                hiddenSources: hiddenSources
             )
 
             let data = try encoder.encode(envelope)
@@ -458,12 +693,18 @@ final class AltSourceStore {
         ]
 
         let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attributesToUpdate as CFDictionary)
-        if updateStatus == errSecItemNotFound {
-            var addQuery = baseQuery
-            addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            SecItemAdd(addQuery as CFDictionary, nil)
+        if updateStatus == errSecSuccess {
+            return
         }
+
+        if updateStatus != errSecItemNotFound {
+            SecItemDelete(baseQuery as CFDictionary)
+        }
+
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        SecItemAdd(addQuery as CFDictionary, nil)
     }
 
     private static func loadFromKeychain() -> KeychainSnapshot? {

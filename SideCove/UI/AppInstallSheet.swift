@@ -591,66 +591,157 @@ final class AppInstallCoordinator {
                 try Task.checkCancellation()
                 self.phase = .uploading(bundle: bundle, progress: 0)
 
-                try await AppInstallerEngine.installSignedIPA(
-                    ipaURL: signed.signedIPAURL,
-                    pairingFileURL: pairingFileURL,
-                    hostName: hostName,
-                    peerHost: peerHost,
-                    peerPort: peerPort
-                ) { [weak self] stage in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        switch stage {
-                        case .connectingTunnel:
-                            self.phase = .signing(bundle: bundle, status: "Opening Remote Pairing RSD tunnel…")
-                        case .uploading(let fraction):
-                            self.phase = .uploading(bundle: bundle, progress: fraction)
-                        case .installing(let fraction):
-                            self.phase = .installing(bundle: bundle, progress: fraction)
-                        case .completed:
-                            break
+                let isHostSelfInstall = Bundle.main.bundleIdentifier.map {
+                    $0.caseInsensitiveCompare(signed.bundleIdentifier) == .orderedSame
+                } ?? false
+
+                // Persist pending self-reinstall metadata BEFORE invoking installation_proxy so that if
+                // installd terminates SideCove mid-upgrade, the next launch reconciles the updated profile.
+                if isHostSelfInstall, let exp = signed.expirationDate {
+                    signingStore.recordPendingHostSelfReinstall(
+                        bundleIdentifier: signed.bundleIdentifier,
+                        teamID: signed.teamID,
+                        teamName: signed.teamName,
+                        profileName: signed.profileName,
+                        expectedProfileUUID: signed.profileUUID,
+                        expirationDate: exp,
+                        signingOrigin: signed.signingOrigin,
+                        signingIdentityName: signed.signingIdentityName,
+                        signedWithAccountID: signed.signedWithAccountID,
+                        signedWithCertificateID: signed.signedWithCertificateID,
+                        signedCertificateSHA256: signed.signedCertificateSHA256
+                    )
+                }
+
+                if isHostSelfInstall && cellularLease.didDisableCellular {
+                    tunnelMonitor.markPendingCellularRestore(usedShortcut: cellularLease.usedShortcut)
+                }
+
+                let hostDirsToCleanAfterUpload: [URL]
+                if isHostSelfInstall {
+                    var dirs = self.stagingDirectoriesToClean
+                    if !dirs.contains(signed.workingDirectory) {
+                        dirs.append(signed.workingDirectory)
+                    }
+                    hostDirsToCleanAfterUpload = dirs
+                } else {
+                    hostDirsToCleanAfterUpload = []
+                }
+                let cleanupAfterUpload: (@Sendable () -> Void)?
+                if hostDirsToCleanAfterUpload.isEmpty {
+                    cleanupAfterUpload = nil
+                } else {
+                    cleanupAfterUpload = {
+                        for dir in hostDirsToCleanAfterUpload {
+                            IPAPackageManager.cleanupDirectory(dir)
                         }
                     }
                 }
 
-                let recordID = signingStore.stableInstalledAppID(forBundleIdentifier: signed.bundleIdentifier)
-                let existingRecord = signingStore.installedApps.first(where: { $0.id == recordID })
-                let cachedIPAFileName = await signingStore.persistCachedIPA(
-                    from: signed.signedIPAURL,
-                    for: recordID
-                )
+                do {
+                    try await AppInstallerEngine.installSignedIPA(
+                        ipaURL: signed.signedIPAURL,
+                        pairingFileURL: pairingFileURL,
+                        hostName: hostName,
+                        peerHost: peerHost,
+                        peerPort: peerPort,
+                        useUpgrade: isHostSelfInstall,
+                        isHostSelfInstall: isHostSelfInstall,
+                        onUploadFinished: cleanupAfterUpload
+                    ) { [weak self] stage in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            switch stage {
+                            case .connectingTunnel:
+                                self.phase = .signing(bundle: bundle, status: "Opening Remote Pairing RSD tunnel…")
+                            case .uploading(let fraction):
+                                self.phase = .uploading(bundle: bundle, progress: fraction)
+                            case .installing(let fraction):
+                                self.phase = .installing(bundle: bundle, progress: fraction)
+                            case .completed:
+                                break
+                            }
+                        }
+                    }
+                } catch {
+                    if isHostSelfInstall {
+                        signingStore.clearPendingHostSelfReinstall()
+                    }
+                    throw error
+                }
 
-                let installedRecord = InstalledApp(
-                    id: recordID,
-                    name: signed.appName,
-                    bundleIdentifier: signed.bundleIdentifier,
-                    version: signed.version,
-                    signingOrigin: signed.signingOrigin,
-                    signingIdentityName: signed.signingIdentityName,
-                    teamName: signed.teamName,
-                    teamID: signed.teamID,
-                    profileName: signed.profileName,
-                    expirationDate: signed.expirationDate,
-                    systemIcon: "app.fill",
-                    isHostApp: false,
-                    hasEmbeddedProfile: true,
-                    signedWithAccountID: signed.signedWithAccountID,
-                    signedWithCertificateID: signed.signedWithCertificateID,
-                    appliedSpecialEntitlements: signed.appliedSpecialEntitlements,
-                    extensionHandlingSummary: signed.extensionHandlingSummary,
-                    sourceName: signed.sourceName,
-                    installedAt: existingRecord?.installedAt ?? Date(),
-                    cachedIPAFileName: cachedIPAFileName,
-                    savedExtensionHandling: signed.extensionHandling,
-                    sourceDownloadURL: signed.sourceDownloadURL ?? existingRecord?.sourceDownloadURL,
-                    lastRefreshedAt: existingRecord != nil ? Date() : nil,
-                    signedCertificateSHA256: signed.signedCertificateSHA256,
-                    provisionedExtensionBundleIDs: signed.provisionedExtensionBundleIDs.isEmpty
-                        ? nil
-                        : signed.provisionedExtensionBundleIDs
-                )
+                let installedRecord: InstalledApp
+                if isHostSelfInstall {
+                    self.stagingDirectoriesToClean.removeAll()
+                    if let exp = signed.expirationDate {
+                        signingStore.recordHostAppRefresh(
+                            bundleIdentifier: signed.bundleIdentifier,
+                            teamID: signed.teamID,
+                            teamName: signed.teamName,
+                            profileName: signed.profileName,
+                            expirationDate: exp,
+                            signingOrigin: signed.signingOrigin,
+                            signingIdentityName: signed.signingIdentityName,
+                            signedWithAccountID: signed.signedWithAccountID,
+                            signedWithCertificateID: signed.signedWithCertificateID,
+                            signedCertificateSHA256: signed.signedCertificateSHA256
+                        )
+                    }
+                    var updatedHost = signingStore.allDisplayedApps.first(where: { $0.isHostApp })
+                        ?? InstalledApp.sideCoveHost()
+                    updatedHost.version = signed.version
+                    updatedHost.expirationDate = signed.expirationDate
+                    updatedHost.teamName = signed.teamName
+                    updatedHost.teamID = signed.teamID
+                    updatedHost.profileName = signed.profileName
+                    updatedHost.signingOrigin = signed.signingOrigin
+                    updatedHost.signingIdentityName = signed.signingIdentityName
+                    updatedHost.signedWithAccountID = signed.signedWithAccountID
+                    updatedHost.signedWithCertificateID = signed.signedWithCertificateID
+                    updatedHost.signedCertificateSHA256 = signed.signedCertificateSHA256
+                    updatedHost.lastRefreshedAt = Date()
+                    installedRecord = updatedHost
+                } else {
+                    let recordID = signingStore.stableInstalledAppID(forBundleIdentifier: signed.bundleIdentifier)
+                    let existingRecord = signingStore.installedApps.first(where: { $0.id == recordID })
+                    let cachedIPAFileName = await signingStore.persistCachedIPA(
+                        from: signed.signedIPAURL,
+                        for: recordID
+                    )
 
-                signingStore.recordInstalledApp(installedRecord, iconPNGData: signed.iconPNGData)
+                    let record = InstalledApp(
+                        id: recordID,
+                        name: signed.appName,
+                        bundleIdentifier: signed.bundleIdentifier,
+                        version: signed.version,
+                        signingOrigin: signed.signingOrigin,
+                        signingIdentityName: signed.signingIdentityName,
+                        teamName: signed.teamName,
+                        teamID: signed.teamID,
+                        profileName: signed.profileName,
+                        expirationDate: signed.expirationDate,
+                        systemIcon: "app.fill",
+                        isHostApp: false,
+                        hasEmbeddedProfile: true,
+                        signedWithAccountID: signed.signedWithAccountID,
+                        signedWithCertificateID: signed.signedWithCertificateID,
+                        appliedSpecialEntitlements: signed.appliedSpecialEntitlements,
+                        extensionHandlingSummary: signed.extensionHandlingSummary,
+                        sourceName: signed.sourceName,
+                        installedAt: existingRecord?.installedAt ?? Date(),
+                        cachedIPAFileName: cachedIPAFileName,
+                        savedExtensionHandling: signed.extensionHandling,
+                        sourceDownloadURL: signed.sourceDownloadURL ?? existingRecord?.sourceDownloadURL,
+                        lastRefreshedAt: existingRecord != nil ? Date() : nil,
+                        signedCertificateSHA256: signed.signedCertificateSHA256,
+                        provisionedExtensionBundleIDs: signed.provisionedExtensionBundleIDs.isEmpty
+                            ? nil
+                            : signed.provisionedExtensionBundleIDs
+                    )
+
+                    signingStore.recordInstalledApp(record, iconPNGData: signed.iconPNGData)
+                    installedRecord = record
+                }
 
                 // Phase 3: Restore Cellular Data before showing completion
                 if cellularLease.didDisableCellular {
@@ -1949,7 +2040,7 @@ final class AppInstallCoordinator {
         // and iOS updates the app in-place without losing app data.
         return IPACustomizationOptions(
             customAppName: app.isHostApp ? bundle.originalAppName : app.name,
-            customBundleIdentifier: app.isHostApp ? bundle.originalBundleIdentifier : app.bundleIdentifier,
+            customBundleIdentifier: app.bundleIdentifier,
             customIconPNGData: nil,
             appendTeamID: false,
             extensionHandling: inferredExtensionMode,

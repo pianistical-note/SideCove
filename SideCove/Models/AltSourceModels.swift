@@ -1032,11 +1032,264 @@ enum AltSourceFetcher {
         dayFormatter.dateFormat = "yyyy-MM-dd"
         return dayFormatter.date(from: value)
     }
+
+    // MARK: - GitHub Releases Hidden Source Fetcher
+
+    private struct RawGitHubRelease: Decodable {
+        let id: Int
+        let tagName: String
+        let name: String?
+        let body: String?
+        let draft: Bool?
+        let prerelease: Bool?
+        let publishedAt: String?
+        let createdAt: String?
+        let assets: [RawGitHubAsset]?
+
+        private enum CodingKeys: String, CodingKey {
+            case id
+            case tagName = "tag_name"
+            case name
+            case body
+            case draft
+            case prerelease
+            case publishedAt = "published_at"
+            case createdAt = "created_at"
+            case assets
+        }
+    }
+
+    private struct RawGitHubAsset: Decodable {
+        let id: Int
+        let name: String
+        let size: Int64?
+        let browserDownloadURL: String
+
+        private enum CodingKeys: String, CodingKey {
+            case id
+            case name
+            case size
+            case browserDownloadURL = "browser_download_url"
+        }
+    }
+
+    /// Fetches SideCove's hidden self-update source directly from GitHub Releases.
+    static func fetchSideCoveGitHubReleasesSource() async throws -> AltSource {
+        try await fetchGitHubReleasesSource(
+            apiURLString: AltSource.sideCoveGitHubReleasesAPIURL,
+            pageURLString: AltSource.sideCoveGitHubReleasesPageURL,
+            sourceID: AltSource.sideCoveGitHubReleasesSourceID,
+            sourceName: "GitHub Releases",
+            appName: "SideCove",
+            developerName: "pianistical-note",
+            subtitle: "On-device iOS sideloader and app container",
+            bundleIdentifier: AltSource.sideCoveCanonicalBundleIdentifier,
+            tintHex: "007AFF"
+        )
+    }
+
+    static func fetchGitHubReleasesSource(
+        apiURLString: String,
+        pageURLString: String,
+        sourceID: String,
+        sourceName: String,
+        appName: String,
+        developerName: String,
+        subtitle: String,
+        bundleIdentifier: String,
+        tintHex: String
+    ) async throws -> AltSource {
+        guard let url = URL(string: apiURLString) else {
+            throw AltSourceFetchError.invalidURL
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let hostVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0"
+        request.setValue("SideCove/\(hostVersion)", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse,
+              (200...299).contains(httpResponse.statusCode) else {
+            throw AltSourceFetchError.badServerResponse
+        }
+
+        return try decodeGitHubReleasesSource(
+            from: data,
+            pageURLString: pageURLString,
+            sourceID: sourceID,
+            sourceName: sourceName,
+            appName: appName,
+            developerName: developerName,
+            subtitle: subtitle,
+            bundleIdentifier: bundleIdentifier,
+            tintHex: tintHex
+        )
+    }
+
+    static func decodeGitHubReleasesSource(
+        from data: Data,
+        pageURLString: String,
+        sourceID: String,
+        sourceName: String,
+        appName: String,
+        developerName: String,
+        subtitle: String,
+        bundleIdentifier: String,
+        tintHex: String
+    ) throws -> AltSource {
+        let releases: [RawGitHubRelease]
+        do {
+            releases = try JSONDecoder().decode([RawGitHubRelease].self, from: data)
+        } catch {
+            throw AltSourceFetchError.decodingFailed
+        }
+
+        let lowerAppName = appName.lowercased()
+        var versions: [AltSourceAppVersion] = []
+
+        for release in releases {
+            if release.draft == true { continue }
+
+            let ipaAssets = (release.assets ?? []).filter {
+                $0.name.lowercased().hasSuffix(".ipa")
+            }
+            guard let asset = ipaAssets.first(where: { $0.name.lowercased().contains(lowerAppName) }) ?? ipaAssets.first,
+                  let downloadURL = URL(string: asset.browserDownloadURL),
+                  let versionString = extractSemanticVersion(from: release.tagName, fallbackName: release.name) else {
+                continue
+            }
+
+            let notes = (release.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackNotes = (release.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let isPrerelease = (release.prerelease == true)
+                || (SemanticVersion(versionString)?.prerelease.isEmpty == false)
+
+            versions.append(
+                AltSourceAppVersion(
+                    id: "\(sourceID)-\(release.id)-\(asset.id)",
+                    version: versionString,
+                    buildVersion: nil,
+                    date: parseAltSourceDate(release.publishedAt ?? release.createdAt),
+                    localizedDescription: notes.isEmpty ? fallbackNotes : notes,
+                    downloadURL: downloadURL,
+                    sizeBytes: asset.size,
+                    minOSVersion: nil,
+                    sourceName: sourceName,
+                    bundleIdentifier: bundleIdentifier,
+                    isBeta: isPrerelease
+                )
+            )
+        }
+
+        versions.sort { lhs, rhs in
+            if let lSemver = SemanticVersion(lhs.version),
+               let rSemver = SemanticVersion(rhs.version),
+               lSemver != rSemver {
+                return lSemver > rSemver
+            }
+            switch (lhs.date, rhs.date) {
+            case let (lDate?, rDate?) where lDate != rDate:
+                return lDate > rDate
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                return lhs.version.compare(rhs.version, options: .numeric) == .orderedDescending
+            }
+        }
+
+        var apps: [AltSourceApp] = []
+        if let preferredLatest = versions.first(where: { !$0.isBeta }) ?? versions.first {
+            let description = preferredLatest.localizedDescription.isEmpty
+                ? subtitle
+                : preferredLatest.localizedDescription
+            apps.append(
+                AltSourceApp(
+                    id: AltSourceApp.canonicalCollapseKey(for: bundleIdentifier),
+                    name: appName,
+                    developerName: developerName,
+                    subtitle: subtitle,
+                    localizedDescription: description,
+                    version: preferredLatest.version,
+                    sizeDescription: preferredLatest.sizeDescription,
+                    bundleIdentifier: bundleIdentifier,
+                    sourceName: sourceName,
+                    sourceNames: [sourceName],
+                    iconURL: nil,
+                    tintHex: tintHex,
+                    category: AltSourceCategory.utilities.title,
+                    screenshotURLs: [],
+                    versions: versions,
+                    minOSVersion: nil,
+                    isBeta: versions.allSatisfy(\.isBeta)
+                )
+            )
+        }
+
+        return AltSource(
+            id: sourceID,
+            name: "\(appName) \(sourceName)",
+            subtitle: "Official \(appName) releases from GitHub",
+            sourceURL: pageURLString,
+            iconURL: nil,
+            tintHex: tintHex,
+            news: [],
+            apps: apps
+        )
+    }
+
+    static func extractSemanticVersion(from tagName: String, fallbackName: String? = nil) -> String? {
+        func normalizeDirect(_ raw: String) -> String? {
+            var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if candidate.hasPrefix("v") || candidate.hasPrefix("V") {
+                candidate.removeFirst()
+            }
+            guard !candidate.isEmpty, SemanticVersion(candidate) != nil else {
+                return nil
+            }
+            return candidate
+        }
+
+        if let direct = normalizeDirect(tagName) {
+            return direct
+        }
+
+        let candidates = [tagName, fallbackName].compactMap { $0 }
+        let pattern = #"(?i)\bv?(\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return nil
+        }
+
+        for text in candidates {
+            if let direct = normalizeDirect(text) {
+                return direct
+            }
+            let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+            if let match = regex.firstMatch(in: text, range: nsRange),
+               let range = Range(match.range(at: 1), in: text) {
+                let extracted = String(text[range])
+                if SemanticVersion(extracted) != nil {
+                    return extracted
+                }
+            }
+        }
+
+        return nil
+    }
 }
 
 // MARK: - Default & Recommended Sources (Real Official Icon & Screenshot URLs)
 
 extension AltSource {
+    /// Hidden self-update source identifier backed by SideCove's GitHub Releases page.
+    static let sideCoveGitHubReleasesSourceID = "com.bertonicsoftwares.SideCove.github-releases"
+    static let sideCoveGitHubReleasesPageURL = "https://github.com/pianistical-note/SideCove/releases"
+    static let sideCoveGitHubReleasesAPIURL = "https://api.github.com/repos/pianistical-note/SideCove/releases"
+    static let sideCoveCanonicalBundleIdentifier = "com.bertonicsoftwares.SideCove"
     /// Pre-loaded default sources with real official icon, screenshot, and version data.
     static let defaultAddedSources: [AltSource] = [
         altStoreClassic,

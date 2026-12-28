@@ -312,7 +312,8 @@ struct AppsView: View {
             guard let match = sourceStore.availableUpdate(
                 forBundleIdentifier: app.bundleIdentifier,
                 teamID: app.teamID,
-                currentVersion: app.version
+                currentVersion: app.version,
+                isHostApp: app.isHostApp
             ) else {
                 return nil
             }
@@ -347,6 +348,9 @@ struct AppsView: View {
             }
             .refreshable {
                 await sourceStore.refreshAll()
+            }
+            .task {
+                await sourceStore.refreshHiddenSourcesIfStale()
             }
             .navigationTitle("Apps")
             .toolbar {
