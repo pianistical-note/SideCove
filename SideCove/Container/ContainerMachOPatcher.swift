@@ -21,6 +21,8 @@ nonisolated struct MachOSliceInspection: Sendable {
     let ncmds: Int
     let sizeofcmds: Int
     let platform: UInt32?
+    let minOSVersion: UInt32?
+    let sdkVersion: UInt32?
     let isEncrypted: Bool
     let hasIdDylib: Bool
     let idDylibName: String?
@@ -63,6 +65,10 @@ nonisolated struct MachOInspection: Sendable {
     let flags: UInt32
     /// Mach-O platform identifier from `LC_BUILD_VERSION` (e.g. `PLATFORM_IOS == 2`, `PLATFORM_IOSSIMULATOR == 7`).
     let platform: UInt32?
+    /// Packed `XXXX.YY.ZZ` minimum OS deployment version from `LC_BUILD_VERSION` or `LC_VERSION_MIN_IPHONEOS`.
+    let minOSVersion: UInt32?
+    /// Packed `XXXX.YY.ZZ` SDK version from `LC_BUILD_VERSION` or `LC_VERSION_MIN_IPHONEOS`.
+    let sdkVersion: UInt32?
     let isEncrypted: Bool
     let hasIdDylib: Bool
     let idDylibName: String?
@@ -98,7 +104,15 @@ nonisolated struct MachOInspection: Sendable {
             } else {
                 pzPart = "none"
             }
-            return "s\(idx)[sub=0x\(String(slice.cpuSubtype, radix: 16)),type=\(typeName),flags=0x\(String(slice.flags, radix: 16)),ncmds=\(slice.ncmds),id=\(idPart),pz=\(pzPart),pad=\(slice.availableHeaderPadding),sig=\(slice.hasCodeSignature)]"
+            let sdkPart: String
+            if let sdk = slice.sdkVersion, sdk != 0 {
+                let major = (sdk >> 16) & 0xFFFF
+                let minor = (sdk >> 8) & 0xFF
+                sdkPart = "\(major).\(minor)"
+            } else {
+                sdkPart = "none"
+            }
+            return "s\(idx)[sub=0x\(String(slice.cpuSubtype, radix: 16)),type=\(typeName),flags=0x\(String(slice.flags, radix: 16)),ncmds=\(slice.ncmds),sdk=\(sdkPart),id=\(idPart),pz=\(pzPart),pad=\(slice.availableHeaderPadding),sig=\(slice.hasCodeSignature)]"
         }
         return "universal=\(isUniversal), slices=\(slices.count): " + sliceSummaries.joined(separator: "; ")
     }
@@ -153,7 +167,7 @@ nonisolated enum ContainerMachOPatcher {
     }
 
     static func inspect(binaryURL: URL) throws -> MachOInspection {
-        let data = try Data(contentsOf: binaryURL)
+        let data = try Data(contentsOf: binaryURL, options: .mappedIfSafe)
         guard data.count >= MemoryLayout<mach_header_64>.size else {
             throw ContainerError.malformedMachO("Binary '\(binaryURL.lastPathComponent)' is too small to be a Mach-O image.")
         }
@@ -189,6 +203,8 @@ nonisolated enum ContainerMachOPatcher {
             fileType: primary.fileType,
             flags: primary.flags,
             platform: primary.platform,
+            minOSVersion: primary.minOSVersion,
+            sdkVersion: primary.sdkVersion,
             isEncrypted: sliceInspections.contains(where: \.isEncrypted),
             hasIdDylib: sliceInspections.allSatisfy(\.hasIdDylib),
             idDylibName: primary.idDylibName,
@@ -233,6 +249,8 @@ nonisolated enum ContainerMachOPatcher {
         }
 
         var platform: UInt32?
+        var minOSVersion: UInt32?
+        var sdkVersion: UInt32?
         var isEncrypted = false
         var hasIdDylib = false
         var idDylibName: String?
@@ -304,10 +322,30 @@ nonisolated enum ContainerMachOPatcher {
                 if cmdSize >= 12 {
                     platform = readUInt32LE(data, at: cursor + 8)
                 }
+                if cmdSize >= 20 {
+                    let parsedMinOS = readUInt32LE(data, at: cursor + 12)
+                    let parsedSDK = readUInt32LE(data, at: cursor + 16)
+                    if parsedMinOS != 0 {
+                        minOSVersion = parsedMinOS
+                    }
+                    if parsedSDK != 0 {
+                        sdkVersion = parsedSDK
+                    }
+                }
 
             case UInt32(LC_VERSION_MIN_IPHONEOS):
                 if platform == nil {
                     platform = UInt32(PLATFORM_IOS)
+                }
+                if cmdSize >= 16 {
+                    let parsedMinOS = readUInt32LE(data, at: cursor + 8)
+                    let parsedSDK = readUInt32LE(data, at: cursor + 12)
+                    if minOSVersion == nil && parsedMinOS != 0 {
+                        minOSVersion = parsedMinOS
+                    }
+                    if sdkVersion == nil && parsedSDK != 0 {
+                        sdkVersion = parsedSDK
+                    }
                 }
 
             case UInt32(LC_RPATH):
@@ -354,6 +392,8 @@ nonisolated enum ContainerMachOPatcher {
             ncmds: ncmds,
             sizeofcmds: sizeofcmds,
             platform: platform,
+            minOSVersion: minOSVersion,
+            sdkVersion: sdkVersion,
             isEncrypted: isEncrypted,
             hasIdDylib: hasIdDylib,
             idDylibName: idDylibName,

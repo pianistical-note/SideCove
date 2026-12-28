@@ -69,8 +69,12 @@ nonisolated final class ContainerSandboxContext: @unchecked Sendable {
     let appGroupDirectories: [String: URL]
     let tweakURLs: [URL]
     let hostSnapshot: ContainerHostSnapshot
+    let guestSDKVersion: UInt32
+    let guestMinOSVersion: UInt32
     let isolatedDefaultsSuiteName: String
     var isolatedUserDefaults: UserDefaults?
+    var mergedGuestInfoDictionary: [String: Any]?
+    var fallbackUsageDescriptions: [String: Any] = [:]
 
     init(
         app: ContainerAppRecord,
@@ -81,7 +85,9 @@ nonisolated final class ContainerSandboxContext: @unchecked Sendable {
         guestDataRootURL: URL,
         appGroupDirectories: [String: URL],
         tweakURLs: [URL],
-        hostSnapshot: ContainerHostSnapshot
+        hostSnapshot: ContainerHostSnapshot,
+        guestSDKVersion: UInt32 = 0,
+        guestMinOSVersion: UInt32 = 0
     ) {
         self.app = app
         self.profile = profile
@@ -92,8 +98,11 @@ nonisolated final class ContainerSandboxContext: @unchecked Sendable {
         self.appGroupDirectories = appGroupDirectories
         self.tweakURLs = tweakURLs
         self.hostSnapshot = hostSnapshot
+        self.guestSDKVersion = guestSDKVersion
+        self.guestMinOSVersion = guestMinOSVersion
         self.isolatedDefaultsSuiteName = app.bundleIdentifier
         self.isolatedUserDefaults = nil
+        self.mergedGuestInfoDictionary = nil
     }
 
     var documentsURL: URL {
@@ -252,11 +261,17 @@ nonisolated enum ContainerRuntimeHooks {
         // Capture SideCove's real host Bundle.main before overwriting Foundation's cached
         // `NSBundle._MergedGlobals`, while still patching `_MergedGlobals` before swizzling
         // `+[NSBundle mainBundle]` so the instruction scanner sees Apple's original IMP.
-        stateLock.withLock { state in
+        let hostBundle: Bundle = stateLock.withLock { state in
             if !state.isSwizzled {
                 state.hostMainBundle = Bundle.main
             }
+            return state.hostMainBundle
         }
+
+        // Precompute guest privacy usage-description fallbacks before activating Bundle swizzles
+        // so missing/legacy UsageDescription keys fall back cleanly to guest sibling keys or
+        // SideCove's host Info.plist without mutating the guest's own defined strings.
+        populateUsageDescriptionFallbacks(for: context, hostBundle: hostBundle)
 
         Zsign.setContainerBootstrapStage("overwrite-nsbundle")
         Zsign.overwriteMainNSBundle(context.guestBundle)
@@ -302,6 +317,11 @@ nonisolated enum ContainerRuntimeHooks {
             keychainNamespace: keychainNamespace,
             hostBundlePath: context.hostSnapshot.hostBundleURL.path
         )
+        Zsign.setContainerBootstrapStage("install-sdk-compat")
+        Zsign.installGuestSDKCompatibilityHooks(
+            guestSDKVersion: context.guestSDKVersion,
+            guestMinOSVersion: context.guestMinOSVersion
+        )
         Zsign.installGuestMetalHooks()
         Zsign.installGuestDead10ccFix()
     }
@@ -309,6 +329,7 @@ nonisolated enum ContainerRuntimeHooks {
     /// Clears the active guest context so Foundation, preferences, Keychain, and dyld APIs
     /// immediately resolve back to SideCove's host sandbox.
     static func deactivate() {
+        Zsign.restoreGuestSDKCompatibilityHooks()
         Zsign.restoreGuestMetalHooks()
         Zsign.restoreGuestLowLevelHooks()
         Zsign.restoreGuestCookiesHook()
@@ -337,6 +358,18 @@ nonisolated enum ContainerRuntimeHooks {
             Bundle.self,
             original: #selector(getter: Bundle.bundleIdentifier),
             replacement: #selector(Bundle.sc_guestBundleIdentifier)
+        )
+
+        // 2b. Bundle privacy usage-description fallbacks (legacy/modern keys & host Info.plist)
+        swizzleInstanceMethod(
+            Bundle.self,
+            original: #selector(Bundle.object(forInfoDictionaryKey:)),
+            replacement: #selector(Bundle.sc_guestObject(forInfoDictionaryKey:))
+        )
+        swizzleInstanceMethod(
+            Bundle.self,
+            original: #selector(getter: Bundle.infoDictionary),
+            replacement: #selector(Bundle.sc_guestInfoDictionary)
         )
 
         // 3. FileManager.urls(for:in:)
@@ -421,6 +454,62 @@ nonisolated enum ContainerRuntimeHooks {
             return nil
         }
     }
+
+    private static let usageDescriptionSiblingFallbacks: [String: [String]] = [
+        "NSCalendarsFullAccessUsageDescription": ["NSCalendarsUsageDescription"],
+        "NSCalendarsWriteOnlyAccessUsageDescription": ["NSCalendarsUsageDescription", "NSCalendarsFullAccessUsageDescription"],
+        "NSCalendarsUsageDescription": ["NSCalendarsFullAccessUsageDescription"],
+        "NSRemindersFullAccessUsageDescription": ["NSRemindersUsageDescription"],
+        "NSRemindersUsageDescription": ["NSRemindersFullAccessUsageDescription"],
+        "NSLocationAlwaysAndWhenInUseUsageDescription": [
+            "NSLocationAlwaysUsageDescription",
+            "NSLocationWhenInUseUsageDescription",
+            "NSLocationUsageDescription"
+        ],
+        "NSLocationAlwaysUsageDescription": [
+            "NSLocationAlwaysAndWhenInUseUsageDescription",
+            "NSLocationWhenInUseUsageDescription"
+        ],
+        "NSLocationWhenInUseUsageDescription": [
+            "NSLocationAlwaysAndWhenInUseUsageDescription",
+            "NSLocationUsageDescription"
+        ],
+        "NSBluetoothAlwaysUsageDescription": ["NSBluetoothPeripheralUsageDescription"],
+        "NSBluetoothPeripheralUsageDescription": ["NSBluetoothAlwaysUsageDescription"],
+        "NSPhotoLibraryAddUsageDescription": ["NSPhotoLibraryUsageDescription"]
+    ]
+
+    private static func populateUsageDescriptionFallbacks(
+        for context: ContainerSandboxContext,
+        hostBundle: Bundle
+    ) {
+        let rawGuestInfo = context.guestBundle.infoDictionary ?? [:]
+        let rawHostInfo = hostBundle.infoDictionary ?? [:]
+
+        var merged = rawGuestInfo
+        var fallbacks: [String: Any] = [:]
+
+        // 1. Bridge legacy <-> modern privacy keys using the guest's own localized/base strings first.
+        for (targetKey, siblingKeys) in usageDescriptionSiblingFallbacks where merged[targetKey] == nil {
+            for sibling in siblingKeys {
+                if let value = context.guestBundle.object(forInfoDictionaryKey: sibling) ?? rawGuestInfo[sibling] {
+                    merged[targetKey] = value
+                    fallbacks[targetKey] = value
+                    break
+                }
+            }
+        }
+
+        // 2. Fall back to SideCove's host privacy usage descriptions for any remaining missing keys
+        //    (e.g., older-SDK guests or tweaks requesting Camera/Mic/Photos/Face ID/etc.).
+        for (key, value) in rawHostInfo where key.hasSuffix("UsageDescription") && merged[key] == nil {
+            merged[key] = value
+            fallbacks[key] = value
+        }
+
+        context.fallbackUsageDescriptions = fallbacks
+        context.mergedGuestInfoDictionary = fallbacks.isEmpty ? nil : merged
+    }
 }
 
 // MARK: - Swizzled Foundation Extensions
@@ -440,6 +529,27 @@ private extension Bundle {
             return context.app.bundleIdentifier
         }
         return sc_guestBundleIdentifier()
+    }
+
+    @objc dynamic func sc_guestObject(forInfoDictionaryKey key: String) -> Any? {
+        if let existing = sc_guestObject(forInfoDictionaryKey: key) {
+            return existing
+        }
+        if key.hasSuffix("UsageDescription"),
+           let context = ContainerRuntimeHooks.activeContext,
+           self === context.guestBundle {
+            return context.fallbackUsageDescriptions[key]
+        }
+        return nil
+    }
+
+    @objc dynamic func sc_guestInfoDictionary() -> [String: Any]? {
+        if let context = ContainerRuntimeHooks.activeContext,
+           self === context.guestBundle,
+           let merged = context.mergedGuestInfoDictionary {
+            return merged
+        }
+        return sc_guestInfoDictionary()
     }
 }
 

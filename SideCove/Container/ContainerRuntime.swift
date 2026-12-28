@@ -525,7 +525,9 @@ enum ContainerGuestLoader {
             guestDataRootURL: profileRootURL,
             appGroupDirectories: groupDirs,
             tweakURLs: tweakURLs,
-            hostSnapshot: hostSnapshot
+            hostSnapshot: hostSnapshot,
+            guestSDKVersion: postSignInspection.sdkVersion ?? 0,
+            guestMinOSVersion: postSignInspection.minOSVersion ?? 0
         )
 
         let ticket = ContainerLaunchTicket(
@@ -698,6 +700,11 @@ enum ContainerGuestLoader {
         //     categories such as Roxas dynamic properties, processName, and bundle loaded state).
         ContainerCrashGuard.setBootstrapStage("finalize-runtime")
         Zsign.finalizeGuestRuntimeAfterLoad(context.guestBundle)
+        Zsign.installGuestLegacyUIKitFallbackIfNeeded(
+            guestBundle: context.guestBundle,
+            guestSDKVersion: context.guestSDKVersion,
+            forceWindowSceneFallback: context.app.configuration.fixBlackScreen
+        )
 
         didSucceed = true
 
