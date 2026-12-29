@@ -222,8 +222,14 @@ nonisolated enum ContainerCrashGuard {
                     summaryParts.append("(\(detail))")
                 }
                 var message = summaryParts.joined(separator: " ") + "."
+                if let faultSymbol = kv["fault_symbol"], !faultSymbol.isEmpty {
+                    message += "\nFault: \(faultSymbol)"
+                }
+                if let faultLRSymbol = kv["fault_lr_symbol"], !faultLRSymbol.isEmpty {
+                    message += "\nLR: \(faultLRSymbol)"
+                }
                 if !crashInfos.isEmpty {
-                    message += "\nCrash Info:\n" + crashInfos.prefix(4).joined(separator: "\n")
+                    message += "\nCrash Info:\n" + crashInfos.prefix(6).joined(separator: "\n")
                 }
                 if let metalError = kv["metal_error"], !metalError.isEmpty {
                     message += "\nMetal Error:\n\(metalError)"
@@ -581,7 +587,9 @@ enum ContainerGuestLoader {
             jitTXMOverride: shouldEnableJIT ? jitTXMOverride : nil,
             jitDeviceAddress: shouldEnableJIT && (resolvedDeviceAddress?.isEmpty == false) ? resolvedDeviceAddress : nil,
             jitRSDPort: shouldEnableJIT ? tunnelVPNMonitor?.peerPort : nil,
-            jitHostName: shouldEnableJIT ? pairingStore?.effectiveHostName : nil
+            jitHostName: shouldEnableJIT ? pairingStore?.effectiveHostName : nil,
+            guestSDKVersion: postSignInspection.sdkVersion,
+            guestMinOSVersion: postSignInspection.minOSVersion
         )
 
         return ContainerPreparedLaunch(
@@ -739,9 +747,11 @@ enum ContainerGuestLoader {
             }
         }
 
-        // 5b. Run post-dlopen ObjC runtime finalization (guest +[NSUserDefaults initialize]
-        //     categories such as Roxas dynamic properties, processName, and bundle loaded state).
+        // 5b. Re-assert SideCove's sandbox hooks (in case bundled sideload-fix dylibs overwrote
+        //     NSFileManager/NSUserDefaults/SecItem during dlopen) and run post-dlopen ObjC runtime
+        //     finalization (guest +[NSUserDefaults initialize] categories, processName, bundle state).
         ContainerCrashGuard.setBootstrapStage("finalize-runtime")
+        ContainerRuntimeHooks.reassertPostLoadHooks()
         Zsign.finalizeGuestRuntimeAfterLoad(context.guestBundle)
         Zsign.installGuestLegacyUIKitFallbackIfNeeded(
             guestBundle: context.guestBundle,
@@ -860,7 +870,11 @@ nonisolated enum ContainerBootstrap {
             let appBundleURL = ContainerStorage.canonicalURL(for: rawAppBundleURL, isDirectory: true)
             let profileRootURL = ContainerStorage.canonicalURL(for: rawProfileRootURL, isDirectory: true)
 
-            guard let app = ContainerInstaller.buildRecordFromAppBundle(at: appBundleURL, existing: nil) else {
+            guard let app = ContainerInstaller.buildRecordFromAppBundle(
+                at: appBundleURL,
+                existing: nil,
+                cacheIcon: false
+            ) else {
                 throw ContainerError.invalidAppBundle("Could not read bundle metadata for \(ticket.appName).")
             }
 
@@ -869,6 +883,18 @@ nonisolated enum ContainerBootstrap {
                 throw ContainerError.missingExecutable(app.executableName)
             }
             let executableURL = ContainerStorage.canonicalURL(for: rawExecutableURL, isDirectory: false)
+
+            var guestSDKVersion = ticket.guestSDKVersion ?? 0
+            var guestMinOSVersion = ticket.guestMinOSVersion ?? 0
+            if guestSDKVersion == 0 || guestMinOSVersion == 0,
+               let inspection = try? ContainerMachOPatcher.inspect(binaryURL: executableURL) {
+                if guestSDKVersion == 0 {
+                    guestSDKVersion = inspection.sdkVersion ?? 0
+                }
+                if guestMinOSVersion == 0 {
+                    guestMinOSVersion = inspection.minOSVersion ?? 0
+                }
+            }
 
             guard let guestBundle = Zsign.createGuestMainBundle(path: appBundleURL.path) ?? Bundle(url: appBundleURL) else {
                 throw ContainerError.invalidAppBundle("Foundation could not open bundle at \(appBundleURL.lastPathComponent).")
@@ -903,7 +929,9 @@ nonisolated enum ContainerBootstrap {
                 guestDataRootURL: profileRootURL,
                 appGroupDirectories: groupDirs,
                 tweakURLs: tweakURLs,
-                hostSnapshot: hostSnapshot
+                hostSnapshot: hostSnapshot,
+                guestSDKVersion: guestSDKVersion,
+                guestMinOSVersion: guestMinOSVersion
             )
 
             let prepared = ContainerPreparedLaunch(

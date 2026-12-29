@@ -245,6 +245,8 @@ nonisolated enum ContainerRuntimeHooks {
         var isSwizzled: Bool = false
         var activeContext: ContainerSandboxContext?
         var hostMainBundle: Bundle = .main
+        var expectedContainerURLIMP: IMP?
+        var expectedStandardDefaultsIMP: IMP?
     }
 
     private static let stateLock = OSAllocatedUnfairLock(initialState: HookState())
@@ -282,6 +284,14 @@ nonisolated enum ContainerRuntimeHooks {
         stateLock.withLock { state in
             if !state.isSwizzled {
                 installObjectiveCSwizzles()
+                state.expectedContainerURLIMP = class_getInstanceMethod(
+                    FileManager.self,
+                    #selector(FileManager.containerURL(forSecurityApplicationGroupIdentifier:))
+                ).map(method_getImplementation)
+                state.expectedStandardDefaultsIMP = class_getClassMethod(
+                    UserDefaults.self,
+                    #selector(getter: UserDefaults.standard)
+                ).map(method_getImplementation)
                 state.isSwizzled = true
             }
             state.activeContext = context
@@ -326,6 +336,38 @@ nonisolated enum ContainerRuntimeHooks {
         )
         Zsign.installGuestMetalHooks()
         Zsign.installGuestDead10ccFix()
+    }
+
+    /// Re-asserts SideCove's critical container isolation ObjC hooks (`FileManager` App Group
+    /// container redirection and `UserDefaults.standard`) after guest binaries and tweaks have
+    /// finished `dlopen`, preventing bundled sideload-fix dylibs (such as `zxPluginsInject`) from
+    /// silently replacing SideCove's sandbox hooks without chaining to `%orig`.
+    static func reassertPostLoadHooks() {
+        let snapshot: (isStrict: Bool, containerIMP: IMP?, defaultsIMP: IMP?) = stateLock.withLock { state in
+            let strict = state.activeContext?.app.configuration.dataIsolationMode == .strictContainer
+            return (strict, state.expectedContainerURLIMP, state.expectedStandardDefaultsIMP)
+        }
+        guard snapshot.isStrict else {
+            return
+        }
+
+        if let expectedContainerIMP = snapshot.containerIMP,
+           let method = class_getInstanceMethod(
+               FileManager.self,
+               #selector(FileManager.containerURL(forSecurityApplicationGroupIdentifier:))
+           ),
+           method_getImplementation(method) != expectedContainerIMP {
+            method_setImplementation(method, expectedContainerIMP)
+        }
+
+        if let expectedDefaultsIMP = snapshot.defaultsIMP,
+           let method = class_getClassMethod(
+               UserDefaults.self,
+               #selector(getter: UserDefaults.standard)
+           ),
+           method_getImplementation(method) != expectedDefaultsIMP {
+            method_setImplementation(method, expectedDefaultsIMP)
+        }
     }
 
     /// Clears the active guest context so Foundation, preferences, Keychain, and dyld APIs

@@ -384,6 +384,9 @@ nonisolated struct ContainerLaunchTicket: Codable, Hashable, Sendable {
     var jitDeviceAddress: String? = nil
     var jitRSDPort: UInt16? = nil
     var jitHostName: String? = nil
+    /// Guest Mach-O SDK and minimum OS versions snapshotted for cold-boot SDK compatibility hooks.
+    var guestSDKVersion: UInt32? = nil
+    var guestMinOSVersion: UInt32? = nil
 }
 
 nonisolated struct ContainerCrashRecord: Identifiable, Codable, Hashable, Sendable {

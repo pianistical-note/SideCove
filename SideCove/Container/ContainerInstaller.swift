@@ -468,7 +468,8 @@ nonisolated enum ContainerInstaller {
 
     static func buildRecordFromAppBundle(
         at appBundleURL: URL,
-        existing: ContainerAppRecord?
+        existing: ContainerAppRecord?,
+        cacheIcon: Bool = true
     ) -> ContainerAppRecord? {
         guard let metadata = try? parseBundleMetadata(at: appBundleURL) else { return nil }
         let manifest = ContainerAppDiskManifest.read(fromAppBundle: appBundleURL)
@@ -484,7 +485,7 @@ nonisolated enum ContainerInstaller {
         }
 
         let iconFileName = existing?.iconFileName
-            ?? cacheIconIfAvailable(from: appBundleURL, appID: appID, infoPlist: metadata.rawInfoPlist)
+            ?? (cacheIcon ? cacheIconIfAvailable(from: appBundleURL, appID: appID, infoPlist: metadata.rawInfoPlist) : nil)
 
         let values = try? appBundleURL.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
         let now = Date()

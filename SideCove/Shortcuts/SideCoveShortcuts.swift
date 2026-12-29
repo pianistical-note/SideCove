@@ -201,19 +201,18 @@ struct LaunchContainerAppIntent: AppIntent {
         }
     }
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        let dialogMessage: String
+    func perform() async throws -> some IntentResult {
         if app.isExitContainer {
-            dialogMessage = await performExitContainerAction()
+            await performExitContainerAction()
         } else {
             let targetRecord = try resolveContainerRecord(for: app)
-            dialogMessage = try await performContainerLaunchAction(
+            try await performContainerLaunchAction(
                 record: targetRecord,
                 overrideEnableJIT: jitMode.overrideValue,
                 forceRestart: forceRestart
             )
         }
-        return .result(dialog: "\(dialogMessage)")
+        return .result()
     }
 
     private func resolveContainerRecord(for entity: ContainerAppEntity) throws -> ContainerAppRecord {
@@ -234,17 +233,16 @@ struct LaunchContainerAppIntent: AppIntent {
 // MARK: - Shared Container Launch & Exit Helpers
 
 @MainActor
-private func performExitContainerAction() -> String {
+private func performExitContainerAction() {
     PendingShortcutActionStore.clear()
     ContainerCrashGuard.clearPendingLaunch()
 
     if ContainerRuntimeHooks.isActive {
         ContainerShortcutCatalog.scheduleHostRelaunch()
-        return "Exiting container and opening SideCove."
+        return
     }
 
     SideCoveAppServices.shared.containerStore.clearPendingLaunch()
-    return "SideCove is open."
 }
 
 @MainActor
@@ -252,12 +250,12 @@ private func performContainerLaunchAction(
     record: ContainerAppRecord,
     overrideEnableJIT: Bool?,
     forceRestart: Bool
-) async throws -> String {
+) async throws {
     // Path 1: A container guest app is currently running inside SideCove's process.
     if ContainerRuntimeHooks.isActive {
         let activeAppID = ContainerRuntimeHooks.activeContext?.app.id
         if activeAppID == record.id && !forceRestart && overrideEnableJIT == nil {
-            return "\(record.displayName) is already open."
+            return
         }
 
         // Fast 1-hop switch: if target app is already patched & signed on disk, arm its
@@ -270,7 +268,7 @@ private func performContainerLaunchAction(
             PendingShortcutActionStore.clear()
             ContainerCrashGuard.armNextLaunch(ticket)
             ContainerShortcutCatalog.scheduleHostRelaunch()
-            return "Switching to \(record.displayName)."
+            return
         }
 
         // Target needs first-time patching or JIT-less signing: hand off to a clean boot of
@@ -280,7 +278,7 @@ private func performContainerLaunchAction(
         )
         ContainerCrashGuard.clearPendingLaunch()
         ContainerShortcutCatalog.scheduleHostRelaunch()
-        return "Preparing \(record.displayName) in SideCove…"
+        return
     }
 
     // Path 2: Main SideCove app is running. Prepare launch using full ContainerStore pipeline.
@@ -328,7 +326,6 @@ private func performContainerLaunchAction(
     UserDefaults.standard.synchronize()
 
     ContainerShortcutCatalog.scheduleHostRelaunch()
-    return "Launching \(liveApp.displayName)."
 }
 
 // MARK: - Exit Container Intent
@@ -341,9 +338,9 @@ struct ExitContainerIntent: AppIntent {
     )
     static let supportedModes: IntentModes = .foreground(.immediate)
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        let message = await performExitContainerAction()
-        return .result(dialog: "\(message)")
+    func perform() async throws -> some IntentResult {
+        await performExitContainerAction()
+        return .result()
     }
 }
 
@@ -681,7 +678,7 @@ nonisolated struct JITAppEntityQuery: EntityStringQuery, EnumerableEntityQuery {
 
 // MARK: - Enable JIT Intent
 
-struct EnableJITIntent: LongRunningIntent, CancellableIntent {
+struct EnableJITIntent: AppIntent {
     static let title: LocalizedStringResource = "Enable JIT"
     static let description = IntentDescription(
         "Enables JIT compilation for the selected sideloaded or containerized app.",
@@ -700,7 +697,7 @@ struct EnableJITIntent: LongRunningIntent, CancellableIntent {
         Summary("Enable JIT for \(\.$app)")
     }
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
+    func perform() async throws -> some IntentResult {
         // Containerized app selected: launch it with JIT enabled.
         if app.isContainerApp {
             if systemContext.currentMode == .background && systemContext.currentMode.canContinueInForeground {
@@ -715,12 +712,12 @@ struct EnableJITIntent: LongRunningIntent, CancellableIntent {
                 throw SideCoveShortcutError.containerAppNotFound(app.name)
             }
 
-            let message = try await performContainerLaunchAction(
+            try await performContainerLaunchAction(
                 record: record,
                 overrideEnableJIT: true,
                 forceRestart: true
             )
-            return .result(dialog: "\(message)")
+            return .result()
         }
 
         // External sideloaded app selected: requires clean host SideCove process.
@@ -743,31 +740,18 @@ struct EnableJITIntent: LongRunningIntent, CancellableIntent {
         let targetBundleID = app.bundleIdentifier
         let targetName = app.name
 
-        let result = try await performBackgroundTask {
-            self.progress.totalUnitCount = 100
-            self.progress.completedUnitCount = 10
-            self.progress.localizedDescription = "Enabling JIT for \(targetName)"
-            self.progress.localizedAdditionalDescription = "Connecting to device…"
-
-            let activation = try await Self.executeEnableJIT(
+        _ = try await withTaskCancellationHandler {
+            try await Self.executeEnableJIT(
                 bundleID: targetBundleID,
                 displayName: targetName
-            ) { stage in
-                let (percent, label) = Self.progressInfo(for: stage)
-                self.progress.completedUnitCount = max(self.progress.completedUnitCount, percent)
-                self.progress.localizedAdditionalDescription = label
-            }
-
-            self.progress.completedUnitCount = 100
-            self.progress.localizedAdditionalDescription = "JIT Active"
-            return activation
-        } onCancel: { _ in
+            ) { _ in }
+        } onCancel: {
             Task { @MainActor in
                 SideCoveAppServices.shared.jitCoordinator.stopActiveSession()
             }
         }
 
-        return .result(dialog: "JIT enabled for \(result.targetName) (PID \(result.pid)).")
+        return .result()
     }
 
     @MainActor
@@ -784,29 +768,6 @@ struct EnableJITIntent: LongRunningIntent, CancellableIntent {
             pairingStore: services.pairingStore,
             onStage: onStage
         )
-    }
-
-    private static func progressInfo(for stage: JITExecutionStage) -> (Int64, String) {
-        switch stage {
-        case .resolvingEndpoint:
-            return (15, "Resolving endpoint…")
-        case .checkingDDI:
-            return (25, "Checking Developer Disk Image…")
-        case .downloadingDDI(let fraction, let detail):
-            return (Int64(25 + (fraction * 25)), detail)
-        case .mountingDDI(let fraction, let detail):
-            return (Int64(50 + (fraction * 15)), detail)
-        case .launchingTarget:
-            return (70, "Launching app…")
-        case .connectingDebugProxy:
-            return (82, "Attaching debugger…")
-        case .attached:
-            return (92, "Debugger attached…")
-        case .runningScript, .completed:
-            return (100, "JIT active")
-        case .cancelled:
-            return (100, "Cancelled")
-        }
     }
 }
 
