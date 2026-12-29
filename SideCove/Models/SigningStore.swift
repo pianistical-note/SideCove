@@ -31,6 +31,7 @@ final class SigningStore {
         let enableElleKitByDefault: Bool
         let enableAutoRefresh: Bool
         let enableOTAFallback: Bool
+        let otaManifestEndpointURL: String?
         let installedApps: [InstalledApp]?
         let hostAppRefreshState: HostAppRefreshState?
         let pendingHostSelfReinstall: HostAppRefreshState?
@@ -67,7 +68,10 @@ final class SigningStore {
     }
 
     var certificates: [SigningCertificate] = [] {
-        didSet { persistIfNeeded() }
+        didSet {
+            persistIfNeeded()
+            scheduleReminderSync()
+        }
     }
 
     var activeCertificateID: UUID? {
@@ -75,11 +79,17 @@ final class SigningStore {
     }
 
     var installedApps: [InstalledApp] = [] {
-        didSet { persistIfNeeded() }
+        didSet {
+            persistIfNeeded()
+            scheduleReminderSync()
+        }
     }
 
     var hostAppRefreshState: HostAppRefreshState? {
-        didSet { persistIfNeeded() }
+        didSet {
+            persistIfNeeded()
+            scheduleReminderSync()
+        }
     }
 
     /// Pending metadata written just before a full `installation_proxy` self-reinstall of SideCove.
@@ -112,16 +122,27 @@ final class SigningStore {
     }
 
     var enableAutoRefresh: Bool = true {
-        didSet { persistIfNeeded() }
+        didSet {
+            persistIfNeeded()
+            scheduleReminderSync(requestAuthorizationIfNeeded: enableAutoRefresh)
+        }
     }
 
     var enableOTAFallback: Bool = false {
         didSet { persistIfNeeded() }
     }
 
+    var otaManifestEndpointURL: String = SemiLocalOTAInstaller.recommendedRelayPreset {
+        didSet { persistIfNeeded() }
+    }
+
+    /// Live status of local expiration reminder notifications scheduled with `UNUserNotificationCenter`.
+    var reminderSyncStatus: RefreshReminderStatus = .disabled
+
     private let inMemoryOnly: Bool
     private let storageDirectoryURL: URL?
     private var isLoading = false
+    private var reminderSyncTask: Task<Void, Never>?
 
     init(
         inMemory: Bool = false,
@@ -349,22 +370,63 @@ final class SigningStore {
         allDisplayedApps.filter { $0.signingOrigin == origin }.count
     }
 
+    func activeAppSlotsCount(for account: AppleIDAccount) -> Int {
+        let expectedHostOrigin: AppSigningOrigin = (account.accountTier == .free || account.accountTier == .unknown)
+            ? .freeAppleID
+            : .paidAppleID
+        return allDisplayedApps.filter { app in
+            if app.signedWithAccountID == account.id {
+                return true
+            }
+            if let accountTeamID = account.teamID,
+               !accountTeamID.isEmpty,
+               let appTeamID = app.teamID,
+               appTeamID.caseInsensitiveCompare(accountTeamID) == .orderedSame {
+                return true
+            }
+            return app.isHostApp && app.signingOrigin == expectedHostOrigin
+        }.count
+    }
+
+    func activeAppSlotsSummary(for account: AppleIDAccount) -> String {
+        account.appSlotsSummary(activeCount: activeAppSlotsCount(for: account))
+    }
+
     var activeAppSlotsSummary: String {
         if let cert = activeCertificate, !cert.isExpired, !cert.ocspStatus.isRevoked {
             let count = installedApps.filter { $0.signedWithCertificateID == cert.id || $0.signingOrigin == .certificate }.count
             return cert.provisionsAllDevices ? "\(count) / Unlimited" : "\(count) / Unlimited (Cert)"
         }
         if let account = activeAppleAccount {
-            let count = allDisplayedApps.filter {
-                $0.signedWithAccountID == account.id || ($0.isHostApp && $0.signingOrigin == (account.accountTier == .free ? .freeAppleID : .paidAppleID))
-            }.count
-            if let maxSlots = account.accountTier.maxAppSlots {
-                return "\(count) / \(maxSlots)"
-            }
-            return "\(count) / Unlimited"
+            return activeAppSlotsSummary(for: account)
         }
         let freeCount = activeAppsCount(for: .freeAppleID)
         return "\(freeCount) / 3"
+    }
+
+    // MARK: - Expiration & Refresh Reminder Notifications
+
+    func syncRefreshReminders(requestAuthorizationIfNeeded: Bool = false) async {
+        guard !inMemoryOnly else {
+            reminderSyncStatus = enableAutoRefresh ? .scheduled(0) : .disabled
+            return
+        }
+        let status = await RefreshReminderScheduler.syncReminders(
+            enabled: enableAutoRefresh,
+            apps: allDisplayedApps,
+            certificates: certificates,
+            requestAuthorizationIfNeeded: requestAuthorizationIfNeeded
+        )
+        reminderSyncStatus = status
+    }
+
+    private func scheduleReminderSync(requestAuthorizationIfNeeded: Bool = false) {
+        guard !isLoading, !inMemoryOnly else { return }
+        reminderSyncTask?.cancel()
+        reminderSyncTask = Task { [weak self] in
+            guard let self else { return }
+            await self.syncRefreshReminders(requestAuthorizationIfNeeded: requestAuthorizationIfNeeded)
+        }
     }
 
     // MARK: - Installed App Persistence, Icons & Cached IPAs
@@ -1201,7 +1263,7 @@ final class SigningStore {
         if activeCertificate != nil {
             return "Unlimited (Certificate)"
         }
-        return "0 / 10"
+        return "\(activeAppsCount(for: .freeAppleID)) / 10"
     }
 
     var autoRefreshSummary: String {
@@ -1979,6 +2041,7 @@ final class SigningStore {
             enableElleKitByDefault: enableElleKitByDefault,
             enableAutoRefresh: enableAutoRefresh,
             enableOTAFallback: enableOTAFallback,
+            otaManifestEndpointURL: otaManifestEndpointURL,
             installedApps: installedApps,
             hostAppRefreshState: hostAppRefreshState,
             pendingHostSelfReinstall: pendingHostSelfReinstall
@@ -2028,6 +2091,7 @@ final class SigningStore {
         enableElleKitByDefault = state.enableElleKitByDefault
         enableAutoRefresh = state.enableAutoRefresh
         enableOTAFallback = state.enableOTAFallback
+        otaManifestEndpointURL = state.otaManifestEndpointURL ?? SemiLocalOTAInstaller.recommendedRelayPreset
     }
 
     // MARK: - Keychain Persistence

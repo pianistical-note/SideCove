@@ -1428,7 +1428,7 @@ private struct SigningSheet: View {
     }
 
     private var registeredAppIDsDisplay: String {
-        signingMode.registeredAppIDsValue(fallbackCount: max(1, freeAppleIDApps.count))
+        signingMode.registeredAppIDsValue(fallbackCount: freeAppleIDApps.count)
     }
 
     private var refreshScheduleDisplay: String {
@@ -1774,12 +1774,22 @@ private struct SigningSheet: View {
         }
     }
 
+    private var tweakInjectionStatusText: String {
+        guard signingStore.enableElleKitByDefault else {
+            return "Manual Only"
+        }
+        if TweakInjectionEngine.locateElleKit() != nil {
+            return "ElleKit Ready"
+        }
+        return "ElleKit (Import Needed)"
+    }
+
     @ViewBuilder
     private var signingPipelineSection: some View {
         Section {
             LabeledContent("Signing Engine", value: "ZsignSwift")
-            LabeledContent("Tweak Injection", value: signingStore.enableElleKitByDefault ? "ElleKit (Enabled)" : "ElleKit (Off)")
-            LabeledContent("Entitlement Audit", value: signingStore.enableSigningAudit ? "Enabled" : "Disabled")
+            LabeledContent("Tweak Injection", value: tweakInjectionStatusText)
+            LabeledContent("Signing Audit", value: signingStore.enableSigningAudit ? "Enabled" : "Disabled")
         } header: {
             Text("Signing Pipeline")
         }

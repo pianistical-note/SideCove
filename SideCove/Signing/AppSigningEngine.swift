@@ -68,6 +68,8 @@ nonisolated enum AppSigningError: LocalizedError, Sendable {
     case missingSigningIdentity
     case certificateRevokedOrExpired(String)
     case missingDeviceUDID
+    case auditFailed(String)
+    case tweakInjectionFailed(String)
     case csrGenerationFailed(String)
     case provisioningFailed(String)
     case signingFailed(String)
@@ -80,6 +82,10 @@ nonisolated enum AppSigningError: LocalizedError, Sendable {
             return detail
         case .missingDeviceUDID:
             return "Apple ID signing needs your device UDID to register this device on your team. Complete Remote Pairing in Settings → Remote Pairing first."
+        case .auditFailed(let detail):
+            return "Signing Audit blocked installation:\n\(detail)"
+        case .tweakInjectionFailed(let detail):
+            return "Tweak injection failed: \(detail)"
         case .csrGenerationFailed(let detail):
             return "Could not generate Apple Development signing key: \(detail)"
         case .provisioningFailed(let detail):
@@ -101,6 +107,20 @@ enum AppSigningEngine {
         pairingStore: RPPairingStore,
         onStatus: @escaping @MainActor (String) -> Void
     ) async throws -> SignedAppArtifact {
+        if signingStore.enableSigningAudit {
+            onStatus("Running pre-signing audit checks…")
+            let report = SigningAuditEngine.audit(
+                bundle: bundle,
+                options: options,
+                identityChoice: identityChoice,
+                signingStore: signingStore,
+                pairingStore: pairingStore
+            )
+            if report.hasBlockingErrors {
+                throw AppSigningError.auditFailed(report.blockingErrorSummary)
+            }
+        }
+
         switch identityChoice {
         case .certificate(let certificateID):
             return try await signWithCertificate(
@@ -158,6 +178,27 @@ enum AppSigningEngine {
                 teamID: teamID
             )
         }.value
+
+        if !options.injectedTweakURLs.isEmpty {
+            let hasDebPackages = options.injectedTweakURLs.contains {
+                $0.pathExtension.lowercased() == "deb"
+            }
+            let elleKitSuffix = options.injectElleKit ? " & ElleKit" : ""
+            let verb = hasDebPackages ? "Unpacking & injecting" : "Injecting"
+            onStatus("\(verb) \(options.injectedTweakURLs.count) tweak(s)\(elleKitSuffix)…")
+            do {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try TweakInjectionEngine.injectTweaks(
+                        into: bundle.appBundleURL,
+                        executableName: bundle.executableName,
+                        tweakURLs: options.injectedTweakURLs,
+                        injectElleKit: options.injectElleKit
+                    )
+                }.value
+            } catch {
+                throw AppSigningError.tweakInjectionFailed(error.localizedDescription)
+            }
+        }
 
         onStatus("Building custom entitlements…")
         let entitlementsDir = bundle.workingDirectory.appendingPathComponent("Entitlements", isDirectory: true)
@@ -309,6 +350,27 @@ enum AppSigningEngine {
                 teamID: teamID
             )
         }.value
+
+        if !options.injectedTweakURLs.isEmpty {
+            let hasDebPackages = options.injectedTweakURLs.contains {
+                $0.pathExtension.lowercased() == "deb"
+            }
+            let elleKitSuffix = options.injectElleKit ? " & ElleKit" : ""
+            let verb = hasDebPackages ? "Unpacking & injecting" : "Injecting"
+            onStatus("\(verb) \(options.injectedTweakURLs.count) tweak(s)\(elleKitSuffix)…")
+            do {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try TweakInjectionEngine.injectTweaks(
+                        into: bundle.appBundleURL,
+                        executableName: bundle.executableName,
+                        tweakURLs: options.injectedTweakURLs,
+                        injectElleKit: options.injectElleKit
+                    )
+                }.value
+            } catch {
+                throw AppSigningError.tweakInjectionFailed(error.localizedDescription)
+            }
+        }
 
         onStatus("Registering App ID \(customized.effectiveBundleID)…")
         var portalAppIDs = try await AppleDeveloperPortalClient.fetchAppIDs(teamID: teamID, headers: headers)

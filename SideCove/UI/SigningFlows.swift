@@ -812,7 +812,7 @@ struct AppleIDAccountDetailView: View {
                     LabeledContent("Account Tier", value: account.accountTier.displayName)
                     LabeledContent("Team Name", value: account.teamName ?? "—")
                     LabeledContent("Team ID", value: account.teamID ?? "—")
-                    LabeledContent("Active App Slots", value: account.appSlotsSummary)
+                    LabeledContent("Active App Slots", value: signingStore.activeAppSlotsSummary(for: account))
                     LabeledContent("Registered App IDs", value: account.appIDsSummary)
                     if let synced = account.lastSyncedAt {
                         LabeledContent("Last Synced", value: synced.formatted(date: .abbreviated, time: .shortened))

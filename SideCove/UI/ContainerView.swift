@@ -21,9 +21,12 @@ struct ContainerView: View {
     @Environment(ContainerStore.self) private var containerStore
     @Environment(SigningStore.self) private var signingStore
     @Environment(RPPairingStore.self) private var pairingStore
+    @Environment(TunnelVPNMonitor.self) private var tunnelVPNMonitor
+    @Environment(JITCoordinator.self) private var jitCoordinator
 
     @State private var isShowingIPAImporter = false
     @State private var appPendingDelete: ContainerAppRecord?
+    @State private var iconExportTarget: ShortcutIconTarget?
 
     private var availableUpdates: [ContainerAppUpdate] {
         containerStore.apps.compactMap { app in
@@ -85,10 +88,68 @@ struct ContainerView: View {
                                 containerStore.requestLaunchApp(
                                     id: app.id,
                                     signingStore: signingStore,
-                                    pairingStore: pairingStore
+                                    pairingStore: pairingStore,
+                                    tunnelVPNMonitor: tunnelVPNMonitor,
+                                    jitCoordinator: jitCoordinator
                                 )
                             }
                             .contextMenu {
+                                    Button {
+                                        containerStore.requestLaunchApp(
+                                            id: app.id,
+                                            signingStore: signingStore,
+                                            pairingStore: pairingStore,
+                                            tunnelVPNMonitor: tunnelVPNMonitor,
+                                            jitCoordinator: jitCoordinator,
+                                            overrideEnableJIT: true
+                                        )
+                                    } label: {
+                                        Label("Run with JIT", systemImage: "bolt.fill")
+                                    }
+
+                                    Button {
+                                        containerStore.setJITOnLaunch(
+                                            !app.configuration.enableJITOnLaunch,
+                                            for: app.id
+                                        )
+                                    } label: {
+                                        Label(
+                                            app.configuration.enableJITOnLaunch
+                                                ? "Disable JIT on Launch"
+                                                : "Enable JIT on Launch",
+                                            systemImage: app.configuration.enableJITOnLaunch
+                                                ? "bolt.slash"
+                                                : "bolt.badge.checkmark"
+                                        )
+                                    }
+
+                                    Menu {
+                                        Button {
+                                            containerStore.setJITScript(nil, for: app.id)
+                                        } label: {
+                                            let isDefault = app.configuration.jitScriptName == nil
+                                            Label(
+                                                "Use Default (\(jitCoordinator.defaultScriptID))",
+                                                systemImage: isDefault ? "checkmark" : ""
+                                            )
+                                        }
+
+                                        Divider()
+
+                                        ForEach(jitCoordinator.availableScriptIDs, id: \.self) { scriptID in
+                                            Button {
+                                                containerStore.setJITScript(scriptID, for: app.id)
+                                            } label: {
+                                                let selected = app.configuration.jitScriptName == scriptID
+                                                Label(scriptID, systemImage: selected ? "checkmark" : "")
+                                            }
+                                        }
+                                    } label: {
+                                        Label("JIT Script", systemImage: "doc.text")
+                                    }
+
+                                    Divider()
+
                                     Button {
                                         containerStore.resolveSigningIdentity(
                                             targetName: app.displayName,
@@ -110,6 +171,14 @@ struct ContainerView: View {
                                         }
                                     } label: {
                                         Label("Re-patch Mach-O", systemImage: "wrench.and.screwdriver")
+                                    }
+
+                                    Divider()
+
+                                    Button {
+                                        iconExportTarget = .containerApp(app)
+                                    } label: {
+                                        Label("Export Shortcut Icon…", systemImage: "square.and.arrow.up")
                                     }
 
                                     Divider()
@@ -140,7 +209,40 @@ struct ContainerView: View {
                 await containerStore.refreshLibrary()
             }
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            iconExportTarget = .sideCoveHost
+                        } label: {
+                            Label("Export SideCove Icon (Exit Container)…", systemImage: "arrow.uturn.backward.circle")
+                        }
+
+                        if !containerStore.apps.isEmpty {
+                            Menu {
+                                ForEach(containerStore.apps) { app in
+                                    Button(app.displayName) {
+                                        iconExportTarget = .containerApp(app)
+                                    }
+                                }
+                            } label: {
+                                Label("Export App Shortcut Icon", systemImage: "app.badge")
+                            }
+                        }
+
+                        Divider()
+
+                        Button {
+                            if let url = URL(string: "shortcuts://") {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            Label("Open Shortcuts App", systemImage: "square.2.layers.3d")
+                        }
+                    } label: {
+                        Image(systemName: "square.2.layers.3d")
+                    }
+                    .accessibilityLabel("Shortcuts & Icons")
+
                     Button {
                         requestIPAImport()
                     } label: {
@@ -153,6 +255,9 @@ struct ContainerView: View {
                     )
                     .accessibilityLabel("Import IPA to Container")
                 }
+            }
+            .sheet(item: $iconExportTarget) { target in
+                ShortcutIconExportSheet(target: target)
             }
             .fileImporter(
                 isPresented: $isShowingIPAImporter,
@@ -466,9 +571,18 @@ private struct ContainerAppRow: View {
             ContainerAppIconView(appID: app.id)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(app.displayName)
-                    .font(.headline)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(app.displayName)
+                        .font(.headline)
+                        .lineLimit(1)
+
+                    if app.configuration.enableJITOnLaunch {
+                        Image(systemName: "bolt.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .accessibilityLabel("JIT Enabled")
+                    }
+                }
 
                 Text(app.bundleIdentifier)
                     .font(.caption)
@@ -550,4 +664,6 @@ private struct ContainerAppIconView: View {
         .environment(ContainerStore(inMemory: true))
         .environment(SigningStore(inMemory: true))
         .environment(RPPairingStore(inMemory: true))
+        .environment(TunnelVPNMonitor(autoStart: false, inMemory: true))
+        .environment(JITCoordinator(inMemory: true))
 }

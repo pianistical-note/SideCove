@@ -12,6 +12,8 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>sidecove</string>
+				<string>stikdebug</string>
+				<string>stikjit</string>
 			</array>
 		</dict>
 	</array>

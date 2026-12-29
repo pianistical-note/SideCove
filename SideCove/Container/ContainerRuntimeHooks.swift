@@ -73,8 +73,10 @@ nonisolated final class ContainerSandboxContext: @unchecked Sendable {
     let guestMinOSVersion: UInt32
     let isolatedDefaultsSuiteName: String
     var isolatedUserDefaults: UserDefaults?
-    var mergedGuestInfoDictionary: [String: Any]?
-    var fallbackUsageDescriptions: [String: Any] = [:]
+    var mergedGuestInfoDictionary: NSMutableDictionary?
+    var injectedGuestInfoDictionary: NSMutableDictionary?
+    var injectedUsageDescriptionKeys: [String] = []
+    var fallbackUsageDescriptions: [String: AnyObject] = [:]
 
     init(
         app: ContainerAppRecord,
@@ -338,7 +340,18 @@ nonisolated enum ContainerRuntimeHooks {
         Zsign.restoreMainCFBundle()
         Zsign.restoreMainNSBundle()
         stateLock.withLock { state in
-            state.activeContext?.isolatedUserDefaults = nil
+            if let context = state.activeContext {
+                if let injectedDict = context.injectedGuestInfoDictionary {
+                    for key in context.injectedUsageDescriptionKeys {
+                        injectedDict.removeObject(forKey: key as NSString)
+                    }
+                }
+                context.injectedGuestInfoDictionary = nil
+                context.injectedUsageDescriptionKeys = []
+                context.mergedGuestInfoDictionary = nil
+                context.fallbackUsageDescriptions = [:]
+                context.isolatedUserDefaults = nil
+            }
             state.activeContext = nil
         }
     }
@@ -479,22 +492,26 @@ nonisolated enum ContainerRuntimeHooks {
         "NSPhotoLibraryAddUsageDescription": ["NSPhotoLibraryUsageDescription"]
     ]
 
+    private static func rawObjectiveCInfoDictionary(for bundle: Bundle) -> NSDictionary? {
+        bundle.perform(#selector(getter: Bundle.infoDictionary))?.takeUnretainedValue() as? NSDictionary
+    }
+
     private static func populateUsageDescriptionFallbacks(
         for context: ContainerSandboxContext,
         hostBundle: Bundle
     ) {
-        let rawGuestInfo = context.guestBundle.infoDictionary ?? [:]
-        let rawHostInfo = hostBundle.infoDictionary ?? [:]
+        let rawGuestInfo = rawObjectiveCInfoDictionary(for: context.guestBundle)
+        let rawHostInfo = rawObjectiveCInfoDictionary(for: hostBundle)
 
-        var merged = rawGuestInfo
-        var fallbacks: [String: Any] = [:]
+        var fallbacks: [String: AnyObject] = [:]
 
         // 1. Bridge legacy <-> modern privacy keys using the guest's own localized/base strings first.
-        for (targetKey, siblingKeys) in usageDescriptionSiblingFallbacks where merged[targetKey] == nil {
+        for (targetKey, siblingKeys) in usageDescriptionSiblingFallbacks
+        where rawGuestInfo?.object(forKey: targetKey as NSString) == nil {
             for sibling in siblingKeys {
-                if let value = context.guestBundle.object(forInfoDictionaryKey: sibling) ?? rawGuestInfo[sibling] {
-                    merged[targetKey] = value
-                    fallbacks[targetKey] = value
+                if let value = context.guestBundle.object(forInfoDictionaryKey: sibling)
+                    ?? rawGuestInfo?.object(forKey: sibling as NSString) {
+                    fallbacks[targetKey] = value as AnyObject
                     break
                 }
             }
@@ -502,13 +519,50 @@ nonisolated enum ContainerRuntimeHooks {
 
         // 2. Fall back to SideCove's host privacy usage descriptions for any remaining missing keys
         //    (e.g., older-SDK guests or tweaks requesting Camera/Mic/Photos/Face ID/etc.).
-        for (key, value) in rawHostInfo where key.hasSuffix("UsageDescription") && merged[key] == nil {
-            merged[key] = value
-            fallbacks[key] = value
+        if let rawHostInfo {
+            for (rawKey, rawValue) in rawHostInfo {
+                guard let key = rawKey as? String,
+                      key.hasSuffix("UsageDescription"),
+                      rawGuestInfo?.object(forKey: key as NSString) == nil,
+                      fallbacks[key] == nil else {
+                    continue
+                }
+                fallbacks[key] = rawValue as AnyObject
+            }
         }
 
         context.fallbackUsageDescriptions = fallbacks
-        context.mergedGuestInfoDictionary = fallbacks.isEmpty ? nil : merged
+        context.injectedGuestInfoDictionary = nil
+        context.injectedUsageDescriptionKeys = []
+        context.mergedGuestInfoDictionary = nil
+
+        guard !fallbacks.isEmpty else {
+            return
+        }
+
+        // Prefer injecting missing fallback keys directly into the guest bundle's underlying
+        // mutable CFBundle info dictionary (`__NSDictionaryM`). This preserves Foundation's
+        // native mutable dictionary identity (avoiding immutable `_SwiftDeferredNSDictionary`
+        // crashes when Foundation/UIKit calls `setObject:forKey:` on `infoDictionary`) and
+        // ensures C/CoreFoundation callers (`CFBundleGetInfoDictionary`) see the fallbacks too.
+        if let mutableGuestInfo = rawGuestInfo as? NSMutableDictionary {
+            var injectedKeys: [String] = []
+            injectedKeys.reserveCapacity(fallbacks.count)
+            for (key, value) in fallbacks {
+                mutableGuestInfo.setObject(value, forKey: key as NSString)
+                injectedKeys.append(key)
+            }
+            context.injectedGuestInfoDictionary = mutableGuestInfo
+            context.injectedUsageDescriptionKeys = injectedKeys
+        } else {
+            // Defensive fallback if an OS version ever returns an immutable NSDictionary:
+            // build a real Objective-C NSMutableDictionary so `setObject:forKey:` still works.
+            let merged = (rawGuestInfo?.mutableCopy() as? NSMutableDictionary) ?? NSMutableDictionary()
+            for (key, value) in fallbacks {
+                merged.setObject(value, forKey: key as NSString)
+            }
+            context.mergedGuestInfoDictionary = merged
+        }
     }
 }
 
@@ -522,28 +576,31 @@ private extension Bundle {
         return sc_guestMainBundle()
     }
 
-    @objc dynamic func sc_guestBundleIdentifier() -> String? {
+    @objc dynamic func sc_guestBundleIdentifier() -> NSString? {
         if let context = ContainerRuntimeHooks.activeContext,
            context.app.configuration.spoofBundleIdentifier,
            self === context.guestBundle {
-            return context.app.bundleIdentifier
+            return context.app.bundleIdentifier as NSString
         }
         return sc_guestBundleIdentifier()
     }
 
-    @objc dynamic func sc_guestObject(forInfoDictionaryKey key: String) -> Any? {
+    @objc dynamic func sc_guestObject(forInfoDictionaryKey key: NSString) -> AnyObject? {
         if let existing = sc_guestObject(forInfoDictionaryKey: key) {
             return existing
         }
         if key.hasSuffix("UsageDescription"),
            let context = ContainerRuntimeHooks.activeContext,
            self === context.guestBundle {
-            return context.fallbackUsageDescriptions[key]
+            return context.fallbackUsageDescriptions[key as String]
         }
         return nil
     }
 
-    @objc dynamic func sc_guestInfoDictionary() -> [String: Any]? {
+    /// Returns Objective-C `NSDictionary?` directly (never Swift `[String: Any]?`) so Foundation's
+    /// underlying mutable `__NSDictionaryM` is never bridged to an immutable
+    /// `_SwiftDeferredNSDictionary<String, Any>` for either the guest bundle or system bundles.
+    @objc dynamic func sc_guestInfoDictionary() -> NSDictionary? {
         if let context = ContainerRuntimeHooks.activeContext,
            self === context.guestBundle,
            let merged = context.mergedGuestInfoDictionary {
@@ -557,9 +614,9 @@ private extension FileManager {
     @objc dynamic func sc_urls(
         for directory: FileManager.SearchPathDirectory,
         in domainMask: FileManager.SearchPathDomainMask
-    ) -> [URL] {
+    ) -> NSArray {
         if let redirected = ContainerRuntimeHooks.redirectedDirectoryURL(for: directory, domainMask: domainMask) {
-            return [redirected]
+            return NSArray(object: redirected as NSURL)
         }
         return sc_urls(for: directory, in: domainMask)
     }
@@ -611,32 +668,36 @@ private extension UserDefaults {
 }
 
 private extension ProcessInfo {
-    @objc dynamic func sc_guestEnvironment() -> [String: String] {
-        var env = sc_guestEnvironment()
+    @objc dynamic func sc_guestEnvironment() -> NSDictionary {
+        let orig = sc_guestEnvironment()
         guard let context = ContainerRuntimeHooks.activeContext else {
-            return env
+            return orig
         }
+        let env = (orig.mutableCopy() as? NSMutableDictionary) ?? NSMutableDictionary(dictionary: orig)
         if context.app.configuration.dataIsolationMode == .strictContainer {
-            env["HOME"] = context.guestDataRootURL.path
-            env["CFFIXED_USER_HOME"] = context.guestDataRootURL.path
+            let guestHome = context.guestDataRootURL.path as NSString
+            env.setObject(guestHome, forKey: "HOME" as NSString)
+            env.setObject(guestHome, forKey: "CFFIXED_USER_HOME" as NSString)
         }
-        env["SIDECOVE_GUEST_BUNDLE_ID"] = context.app.bundleIdentifier
-        env["SIDECOVE_DATA_PROFILE_ID"] = context.profile.id.uuidString
+        env.setObject(context.app.bundleIdentifier as NSString, forKey: "SIDECOVE_GUEST_BUNDLE_ID" as NSString)
+        env.setObject(context.profile.id.uuidString as NSString, forKey: "SIDECOVE_DATA_PROFILE_ID" as NSString)
         for (key, value) in context.app.configuration.customEnvironment {
-            env[key] = value
+            env.setObject(value as NSString, forKey: key as NSString)
         }
         return env
     }
 
-    @objc dynamic func sc_guestArguments() -> [String] {
-        var args = sc_guestArguments()
+    @objc dynamic func sc_guestArguments() -> NSArray {
+        let orig = sc_guestArguments()
         guard let context = ContainerRuntimeHooks.activeContext else {
-            return args
+            return orig
         }
-        if args.isEmpty {
-            return [context.guestExecutableURL.path]
+        let guestExecPath = context.guestExecutableURL.path as NSString
+        if orig.count == 0 {
+            return NSArray(object: guestExecPath)
         }
-        args[0] = context.guestExecutableURL.path
+        let args = (orig.mutableCopy() as? NSMutableArray) ?? NSMutableArray(array: orig as [AnyObject])
+        args.replaceObject(at: 0, with: guestExecPath)
         return args
     }
 }

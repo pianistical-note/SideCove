@@ -90,12 +90,13 @@ enum AppInstallSheetPhase {
     case signing(bundle: InspectedIPABundle, status: String)
     case uploading(bundle: InspectedIPABundle, progress: Double)
     case installing(bundle: InspectedIPABundle, progress: Double)
+    case otaInstalling(bundle: InspectedIPABundle, status: String, progress: Double?)
     case completed(InstalledApp, iconPNGData: Data?)
     case failed(title: String, message: String, retryBundle: InspectedIPABundle?)
 
     var isBusy: Bool {
         switch self {
-        case .downloading, .inspecting, .signing, .uploading, .installing:
+        case .downloading, .inspecting, .signing, .uploading, .installing, .otaInstalling:
             return true
         case .configuring, .completed, .failed:
             return false
@@ -176,6 +177,47 @@ struct AppRefreshErrorAlert: Identifiable, Sendable {
     let needsIPAImport: Bool
 }
 
+nonisolated struct RefreshAllAppsFailure: Sendable {
+    let appName: String
+    let message: String
+}
+
+nonisolated struct RefreshAllAppsOutcome: Sendable {
+    let totalEligible: Int
+    let succeededCount: Int
+    let failures: [RefreshAllAppsFailure]
+    let wasCancelled: Bool
+}
+
+nonisolated enum RefreshAllAppsError: LocalizedError, Sendable {
+    case alreadyInProgress
+    case nothingToRefresh
+    case deviceNotPaired
+    case vpnNotConnected
+    case missingSigningIdentity
+    case cancelled
+    case allFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .alreadyInProgress:
+            return "Another app install or refresh is already in progress in SideCove."
+        case .nothingToRefresh:
+            return "No sideloaded apps are currently eligible for refresh."
+        case .deviceNotPaired:
+            return AppInstallError.missingPairingFile.localizedDescription
+        case .vpnNotConnected:
+            return AppInstallError.vpnNotConnected.localizedDescription
+        case .missingSigningIdentity:
+            return AppSigningError.missingSigningIdentity.localizedDescription
+        case .cancelled:
+            return "App refresh was cancelled."
+        case .allFailed(let detail):
+            return detail
+        }
+    }
+}
+
 @Observable
 final class AppInstallCoordinator {
     /// Triggers the `"Install (APPNAME)?"` confirmation alert from any source view.
@@ -188,7 +230,13 @@ final class AppInstallCoordinator {
     var downloadError: DownloadErrorAlert?
 
     /// Tracks an in-progress instant refresh shown inline in the Apps tab.
-    var activeRefresh: ActiveAppRefresh?
+    var activeRefresh: ActiveAppRefresh? {
+        didSet {
+            if let activeRefresh {
+                shortcutRefreshObserver?(activeRefresh)
+            }
+        }
+    }
 
     /// Dismissible confirmation banner shown in the Apps tab after instant refresh completes.
     var refreshStatusMessage: String?
@@ -219,8 +267,11 @@ final class AppInstallCoordinator {
 
     /// Tracks staging directories to clean up when the sheet closes.
     private var stagingDirectoriesToClean: [URL] = []
+    private var attachedTweaksStagingDir: URL?
     private var activeTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var shortcutRefreshObserver: ((ActiveAppRefresh) -> Void)?
+    private var activeOTAInstaller: SemiLocalOTAInstaller?
     private var activeInstallBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var activeRefreshBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
@@ -533,24 +584,47 @@ final class AppInstallCoordinator {
             return
         }
 
-        // Pre-flight check for device installation readiness
-        guard let pairingFileURL = pairingStore.pairingFileURL else {
-            phase = .failed(
-                title: "Device Not Paired",
-                message: AppInstallError.missingPairingFile.localizedDescription,
-                retryBundle: bundle
-            )
+        // Pre-flight check for device installation readiness (direct idevice or Semi-Local OTA fallback)
+        tunnelMonitor.refresh()
+        let directPairingURL = pairingStore.pairingFileURL
+        let hasDirectTransport = directPairingURL != nil && tunnelMonitor.status.hasAnyTunnelInterface
+        let useOTAFallback = !hasDirectTransport && signingStore.enableOTAFallback
+
+        if !hasDirectTransport && !useOTAFallback {
+            if directPairingURL == nil {
+                phase = .failed(
+                    title: "Device Not Paired",
+                    message: AppInstallError.missingPairingFile.localizedDescription,
+                    retryBundle: bundle
+                )
+            } else {
+                phase = .failed(
+                    title: "Loopback VPN Off",
+                    message: AppInstallError.vpnNotConnected.localizedDescription,
+                    retryBundle: bundle
+                )
+            }
             return
         }
 
-        tunnelMonitor.refresh()
-        guard tunnelMonitor.status.hasAnyTunnelInterface else {
-            phase = .failed(
-                title: "Loopback VPN Off",
-                message: AppInstallError.vpnNotConnected.localizedDescription,
-                retryBundle: bundle
-            )
-            return
+        let otaEndpoint = signingStore.otaManifestEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if useOTAFallback {
+            if otaEndpoint.isEmpty {
+                phase = .failed(
+                    title: "OTA Relay Required",
+                    message: SemiLocalOTAError.missingManifestEndpoint.localizedDescription,
+                    retryBundle: bundle
+                )
+                return
+            }
+            if SemiLocalOTAInstaller.validateManifestEndpoint(otaEndpoint) == nil {
+                phase = .failed(
+                    title: "Invalid OTA Relay URL",
+                    message: SemiLocalOTAError.invalidManifestEndpoint(otaEndpoint).localizedDescription,
+                    retryBundle: bundle
+                )
+                return
+            }
         }
 
         let currentOptions = options
@@ -559,6 +633,8 @@ final class AppInstallCoordinator {
         let peerPort = tunnelMonitor.peerPort
 
         activeTask?.cancel()
+        activeOTAInstaller?.stop()
+        activeOTAInstaller = nil
         phase = .signing(bundle: bundle, status: "Preparing signing pipeline…")
 
         activeTask = Task { [weak self] in
@@ -581,98 +657,140 @@ final class AppInstallCoordinator {
 
                 try Task.checkCancellation()
 
-                // Phase 2 (Local Loopback): Pause Cellular Data briefly if on Cellular-only
-                cellularLease = try await tunnelMonitor.prepareLoopbackForLocalTransfer(
-                    appName: signed.appName
-                ) { [weak self] status in
-                    self?.phase = .signing(bundle: bundle, status: status)
-                }
-
-                try Task.checkCancellation()
-                self.phase = .uploading(bundle: bundle, progress: 0)
-
                 let isHostSelfInstall = Bundle.main.bundleIdentifier.map {
                     $0.caseInsensitiveCompare(signed.bundleIdentifier) == .orderedSame
                 } ?? false
 
-                // Persist pending self-reinstall metadata BEFORE invoking installation_proxy so that if
-                // installd terminates SideCove mid-upgrade, the next launch reconciles the updated profile.
-                if isHostSelfInstall, let exp = signed.expirationDate {
-                    signingStore.recordPendingHostSelfReinstall(
-                        bundleIdentifier: signed.bundleIdentifier,
-                        teamID: signed.teamID,
-                        teamName: signed.teamName,
-                        profileName: signed.profileName,
-                        expectedProfileUUID: signed.profileUUID,
-                        expirationDate: exp,
-                        signingOrigin: signed.signingOrigin,
-                        signingIdentityName: signed.signingIdentityName,
-                        signedWithAccountID: signed.signedWithAccountID,
-                        signedWithCertificateID: signed.signedWithCertificateID,
-                        signedCertificateSHA256: signed.signedCertificateSHA256
-                    )
-                }
+                if useOTAFallback {
+                    let otaInstaller = SemiLocalOTAInstaller()
+                    self.activeOTAInstaller = otaInstaller
+                    defer { self.activeOTAInstaller = nil }
 
-                if isHostSelfInstall && cellularLease.didDisableCellular {
-                    tunnelMonitor.markPendingCellularRestore(usedShortcut: cellularLease.usedShortcut)
-                }
-
-                let hostDirsToCleanAfterUpload: [URL]
-                if isHostSelfInstall {
-                    var dirs = self.stagingDirectoriesToClean
-                    if !dirs.contains(signed.workingDirectory) {
-                        dirs.append(signed.workingDirectory)
-                    }
-                    hostDirsToCleanAfterUpload = dirs
-                } else {
-                    hostDirsToCleanAfterUpload = []
-                }
-                let cleanupAfterUpload: (@Sendable () -> Void)?
-                if hostDirsToCleanAfterUpload.isEmpty {
-                    cleanupAfterUpload = nil
-                } else {
-                    cleanupAfterUpload = {
-                        for dir in hostDirsToCleanAfterUpload {
-                            IPAPackageManager.cleanupDirectory(dir)
-                        }
-                    }
-                }
-
-                do {
-                    try await AppInstallerEngine.installSignedIPA(
+                    try await otaInstaller.install(
                         ipaURL: signed.signedIPAURL,
-                        pairingFileURL: pairingFileURL,
-                        hostName: hostName,
-                        peerHost: peerHost,
-                        peerPort: peerPort,
-                        useUpgrade: isHostSelfInstall,
-                        isHostSelfInstall: isHostSelfInstall,
-                        onUploadFinished: cleanupAfterUpload
+                        bundleID: signed.bundleIdentifier,
+                        appName: signed.appName,
+                        version: signed.version,
+                        iconData: signed.iconPNGData,
+                        manifestEndpoint: otaEndpoint
                     ) { [weak self] stage in
                         Task { @MainActor [weak self] in
                             guard let self else { return }
                             switch stage {
-                            case .connectingTunnel:
-                                self.phase = .signing(bundle: bundle, status: "Opening Remote Pairing RSD tunnel…")
-                            case .uploading(let fraction):
-                                self.phase = .uploading(bundle: bundle, progress: fraction)
-                            case .installing(let fraction):
-                                self.phase = .installing(bundle: bundle, progress: fraction)
+                            case .startingServer:
+                                self.phase = .otaInstalling(
+                                    bundle: bundle,
+                                    status: "Starting local 127.0.0.1 OTA server…",
+                                    progress: nil
+                                )
+                            case .awaitingUserPrompt:
+                                self.phase = .otaInstalling(
+                                    bundle: bundle,
+                                    status: "Tap Install on the iOS prompt to begin downloading from SideCove.",
+                                    progress: nil
+                                )
+                            case .servingIPA(let fraction):
+                                self.phase = .otaInstalling(
+                                    bundle: bundle,
+                                    status: "Serving signed IPA to iOS (\(Int(fraction * 100))%)…",
+                                    progress: fraction
+                                )
                             case .completed:
                                 break
                             }
                         }
                     }
-                } catch {
-                    if isHostSelfInstall {
-                        signingStore.clearPendingHostSelfReinstall()
+                } else if let pairingFileURL = directPairingURL {
+                    // Phase 2 (Local Loopback): Pause Cellular Data briefly if on Cellular-only
+                    cellularLease = try await tunnelMonitor.prepareLoopbackForLocalTransfer(
+                        appName: signed.appName
+                    ) { [weak self] status in
+                        self?.phase = .signing(bundle: bundle, status: status)
                     }
-                    throw error
+
+                    try Task.checkCancellation()
+                    self.phase = .uploading(bundle: bundle, progress: 0)
+
+                    // Persist pending self-reinstall metadata BEFORE invoking installation_proxy so that if
+                    // installd terminates SideCove mid-upgrade, the next launch reconciles the updated profile.
+                    if isHostSelfInstall, let exp = signed.expirationDate {
+                        signingStore.recordPendingHostSelfReinstall(
+                            bundleIdentifier: signed.bundleIdentifier,
+                            teamID: signed.teamID,
+                            teamName: signed.teamName,
+                            profileName: signed.profileName,
+                            expectedProfileUUID: signed.profileUUID,
+                            expirationDate: exp,
+                            signingOrigin: signed.signingOrigin,
+                            signingIdentityName: signed.signingIdentityName,
+                            signedWithAccountID: signed.signedWithAccountID,
+                            signedWithCertificateID: signed.signedWithCertificateID,
+                            signedCertificateSHA256: signed.signedCertificateSHA256
+                        )
+                    }
+
+                    if isHostSelfInstall && cellularLease.didDisableCellular {
+                        tunnelMonitor.markPendingCellularRestore(usedShortcut: cellularLease.usedShortcut)
+                    }
+
+                    let hostDirsToCleanAfterUpload: [URL]
+                    if isHostSelfInstall {
+                        var dirs = self.stagingDirectoriesToClean
+                        if !dirs.contains(signed.workingDirectory) {
+                            dirs.append(signed.workingDirectory)
+                        }
+                        hostDirsToCleanAfterUpload = dirs
+                    } else {
+                        hostDirsToCleanAfterUpload = []
+                    }
+                    let cleanupAfterUpload: (@Sendable () -> Void)?
+                    if hostDirsToCleanAfterUpload.isEmpty {
+                        cleanupAfterUpload = nil
+                    } else {
+                        cleanupAfterUpload = {
+                            for dir in hostDirsToCleanAfterUpload {
+                                IPAPackageManager.cleanupDirectory(dir)
+                            }
+                        }
+                    }
+
+                    do {
+                        try await AppInstallerEngine.installSignedIPA(
+                            ipaURL: signed.signedIPAURL,
+                            pairingFileURL: pairingFileURL,
+                            hostName: hostName,
+                            peerHost: peerHost,
+                            peerPort: peerPort,
+                            useUpgrade: isHostSelfInstall,
+                            isHostSelfInstall: isHostSelfInstall,
+                            onUploadFinished: cleanupAfterUpload
+                        ) { [weak self] stage in
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                switch stage {
+                                case .connectingTunnel:
+                                    self.phase = .signing(bundle: bundle, status: "Opening Remote Pairing RSD tunnel…")
+                                case .uploading(let fraction):
+                                    self.phase = .uploading(bundle: bundle, progress: fraction)
+                                case .installing(let fraction):
+                                    self.phase = .installing(bundle: bundle, progress: fraction)
+                                case .completed:
+                                    break
+                                }
+                            }
+                        }
+                    } catch {
+                        if isHostSelfInstall {
+                            signingStore.clearPendingHostSelfReinstall()
+                        }
+                        throw error
+                    }
                 }
 
                 let installedRecord: InstalledApp
                 if isHostSelfInstall {
                     self.stagingDirectoriesToClean.removeAll()
+                    self.attachedTweaksStagingDir = nil
                     if let exp = signed.expirationDate {
                         signingStore.recordHostAppRefresh(
                             bundleIdentifier: signed.bundleIdentifier,
@@ -915,79 +1033,174 @@ final class AppInstallCoordinator {
         }
         guard !(isSheetPresented && phase.isBusy) else { return }
 
-        let sideloaded = apps.filter { !$0.isHostApp && signingStore.canInstantRefresh($0) }
-        let host = apps.filter { $0.isHostApp && signingStore.canInstantRefresh($0) }
-        // Refresh sideloaded apps first, then SideCove host app last (in case host requires full reinstall).
-        let queue = sideloaded + host
-
-        guard !queue.isEmpty else {
+        let validated: (queue: [InstalledApp], pairingFileURL: URL)
+        do {
+            validated = try validateRefreshAllAppsPreconditions(
+                apps: apps,
+                signingStore: signingStore,
+                pairingStore: pairingStore,
+                tunnelMonitor: tunnelMonitor
+            )
+        } catch let error as RefreshAllAppsError {
+            let title: String
+            switch error {
+            case .nothingToRefresh: title = "Nothing to Refresh"
+            case .deviceNotPaired: title = "Device Not Paired"
+            case .vpnNotConnected: title = "Loopback VPN Off"
+            case .missingSigningIdentity: title = "No Signing Identity"
+            default: title = "Refresh Failed"
+            }
             refreshError = AppRefreshErrorAlert(
                 app: nil,
-                title: "Nothing to Refresh",
-                message: "No apps are currently eligible for refresh.",
+                title: title,
+                message: error.localizedDescription,
+                needsIPAImport: false
+            )
+            return
+        } catch {
+            refreshError = AppRefreshErrorAlert(
+                app: nil,
+                title: "Refresh Failed",
+                message: error.localizedDescription,
                 needsIPAImport: false
             )
             return
         }
-
-        guard let pairingFileURL = pairingStore.pairingFileURL else {
-            refreshError = AppRefreshErrorAlert(
-                app: nil,
-                title: "Device Not Paired",
-                message: AppInstallError.missingPairingFile.localizedDescription,
-                needsIPAImport: false
-            )
-            return
-        }
-
-        tunnelMonitor.refresh()
-        guard tunnelMonitor.status.hasAnyTunnelInterface else {
-            refreshError = AppRefreshErrorAlert(
-                app: nil,
-                title: "Loopback VPN Off",
-                message: AppInstallError.vpnNotConnected.localizedDescription,
-                needsIPAImport: false
-            )
-            return
-        }
-
-        guard signingStore.preferredSigningIdentityChoice != nil
-                || queue.contains(where: { signingStore.resolveRefreshSigningIdentity(for: $0) != nil }) else {
-            refreshError = AppRefreshErrorAlert(
-                app: nil,
-                title: "No Signing Identity",
-                message: AppSigningError.missingSigningIdentity.localizedDescription,
-                needsIPAImport: false
-            )
-            return
-        }
-
-        let hostName = pairingStore.effectiveHostName
-        let peerHost = tunnelMonitor.peerHost
-        let peerPort = tunnelMonitor.peerPort
 
         refreshStatusMessage = nil
         refreshError = nil
 
         refreshTask = Task { [weak self] in
             guard let self else { return }
-            self.beginRefreshBackgroundTask(name: "SideCove.RefreshAllApps")
-            defer { self.endRefreshBackgroundTask() }
+            _ = await self.performRefreshAllAppsBatch(
+                queue: validated.queue,
+                pairingFileURL: validated.pairingFileURL,
+                signingStore: signingStore,
+                pairingStore: pairingStore,
+                tunnelMonitor: tunnelMonitor
+            )
+        }
+    }
 
-            var succeeded = 0
-            var failures: [(name: String, message: String)] = []
-            var sessionCache = AppleIDRefreshSessionCache()
-            var batchCleanupDirs: [URL] = []
-            defer {
-                let dirs = batchCleanupDirs
-                if !dirs.isEmpty {
-                    Task.detached(priority: .utility) {
-                        for dir in dirs {
-                            IPAPackageManager.cleanupDirectory(dir)
-                        }
+    /// Async entry point used by the "Refresh All Apps" App Intent (Apple Shortcuts).
+    func refreshAllAppsForShortcut(
+        apps: [InstalledApp],
+        signingStore: SigningStore,
+        pairingStore: RPPairingStore,
+        tunnelMonitor: TunnelVPNMonitor,
+        onProgress: @escaping @MainActor (ActiveAppRefresh) -> Void
+    ) async throws -> RefreshAllAppsOutcome {
+        guard activeRefresh == nil, !(isSheetPresented && phase.isBusy) else {
+            throw RefreshAllAppsError.alreadyInProgress
+        }
+
+        let validated = try validateRefreshAllAppsPreconditions(
+            apps: apps,
+            signingStore: signingStore,
+            pairingStore: pairingStore,
+            tunnelMonitor: tunnelMonitor
+        )
+
+        refreshStatusMessage = nil
+        refreshError = nil
+        shortcutRefreshObserver = onProgress
+        defer { shortcutRefreshObserver = nil }
+
+        let batchTask = Task { @MainActor in
+            await self.performRefreshAllAppsBatch(
+                queue: validated.queue,
+                pairingFileURL: validated.pairingFileURL,
+                signingStore: signingStore,
+                pairingStore: pairingStore,
+                tunnelMonitor: tunnelMonitor
+            )
+        }
+        refreshTask = Task { @MainActor in
+            _ = await batchTask.value
+        }
+
+        let outcome = await withTaskCancellationHandler {
+            await batchTask.value
+        } onCancel: {
+            batchTask.cancel()
+        }
+
+        if outcome.wasCancelled {
+            throw RefreshAllAppsError.cancelled
+        }
+        if outcome.succeededCount == 0, let firstFailure = outcome.failures.first {
+            throw RefreshAllAppsError.allFailed("\(firstFailure.appName): \(firstFailure.message)")
+        }
+        return outcome
+    }
+
+    private func validateRefreshAllAppsPreconditions(
+        apps: [InstalledApp],
+        signingStore: SigningStore,
+        pairingStore: RPPairingStore,
+        tunnelMonitor: TunnelVPNMonitor
+    ) throws -> (queue: [InstalledApp], pairingFileURL: URL) {
+        let sideloaded = apps.filter { !$0.isHostApp && signingStore.canInstantRefresh($0) }
+        let host = apps.filter { $0.isHostApp && signingStore.canInstantRefresh($0) }
+        // Refresh sideloaded apps first, then SideCove host app last (in case host requires full reinstall).
+        let queue = sideloaded + host
+
+        guard !queue.isEmpty else {
+            throw RefreshAllAppsError.nothingToRefresh
+        }
+        guard let pairingFileURL = pairingStore.pairingFileURL else {
+            throw RefreshAllAppsError.deviceNotPaired
+        }
+
+        tunnelMonitor.refresh()
+        guard tunnelMonitor.status.hasAnyTunnelInterface else {
+            throw RefreshAllAppsError.vpnNotConnected
+        }
+
+        guard signingStore.preferredSigningIdentityChoice != nil
+                || queue.contains(where: { signingStore.resolveRefreshSigningIdentity(for: $0) != nil }) else {
+            throw RefreshAllAppsError.missingSigningIdentity
+        }
+
+        return (queue, pairingFileURL)
+    }
+
+    private func performRefreshAllAppsBatch(
+        queue: [InstalledApp],
+        pairingFileURL: URL,
+        signingStore: SigningStore,
+        pairingStore: RPPairingStore,
+        tunnelMonitor: TunnelVPNMonitor
+    ) async -> RefreshAllAppsOutcome {
+        let hostName = pairingStore.effectiveHostName
+        let peerHost = tunnelMonitor.peerHost
+        let peerPort = tunnelMonitor.peerPort
+
+        self.beginRefreshBackgroundTask(name: "SideCove.RefreshAllApps")
+        defer { self.endRefreshBackgroundTask() }
+
+        var succeeded = 0
+        var failures: [(name: String, message: String)] = []
+        func makeOutcome(wasCancelled: Bool) -> RefreshAllAppsOutcome {
+            RefreshAllAppsOutcome(
+                totalEligible: queue.count,
+                succeededCount: succeeded,
+                failures: failures.map { RefreshAllAppsFailure(appName: $0.name, message: $0.message) },
+                wasCancelled: wasCancelled
+            )
+        }
+        var sessionCache = AppleIDRefreshSessionCache()
+        var batchCleanupDirs: [URL] = []
+        defer {
+            let dirs = batchCleanupDirs
+            if !dirs.isEmpty {
+                Task.detached(priority: .utility) {
+                    for dir in dirs {
+                        IPAPackageManager.cleanupDirectory(dir)
                     }
                 }
             }
+        }
 
             struct PreparedBatchEntry {
                 let app: InstalledApp
@@ -1064,7 +1277,7 @@ final class AppInstallCoordinator {
                 } catch is CancellationError {
                     self.activeRefresh = nil
                     self.refreshTask = nil
-                    return
+                    return makeOutcome(wasCancelled: true)
                 } catch {
                     failures.append((app.name, error.localizedDescription))
                 }
@@ -1180,7 +1393,7 @@ final class AppInstallCoordinator {
                             await tunnelMonitor.finishLoopbackTransfer(phase2Lease)
                             self.activeRefresh = nil
                             self.refreshTask = nil
-                            return
+                            return makeOutcome(wasCancelled: true)
                         } catch let installError as AppInstallError where installError.isFallbackEligibleForFullReSign {
                             for entry in fastReadyEntries {
                                 postMisagentFallbacks.append(
@@ -1229,7 +1442,7 @@ final class AppInstallCoordinator {
                             await tunnelMonitor.finishLoopbackTransfer(phase2Lease)
                             self.activeRefresh = nil
                             self.refreshTask = nil
-                            return
+                            return makeOutcome(wasCancelled: true)
                         } catch {
                             failures.append((entry.package.app.name, error.localizedDescription))
                         }
@@ -1247,7 +1460,7 @@ final class AppInstallCoordinator {
                     }
                     self.activeRefresh = nil
                     self.refreshTask = nil
-                    return
+                    return makeOutcome(wasCancelled: true)
                 } catch {
                     if phase2Lease.didDisableCellular {
                         await tunnelMonitor.finishLoopbackTransfer(phase2Lease)
@@ -1276,7 +1489,7 @@ final class AppInstallCoordinator {
                     } catch is CancellationError {
                         self.activeRefresh = nil
                         self.refreshTask = nil
-                        return
+                        return makeOutcome(wasCancelled: true)
                     } catch {
                         for entry in orderedFallbacks {
                             failures.append((entry.app.name, error.localizedDescription))
@@ -1314,7 +1527,7 @@ final class AppInstallCoordinator {
                     } catch is CancellationError {
                         self.activeRefresh = nil
                         self.refreshTask = nil
-                        return
+                        return makeOutcome(wasCancelled: true)
                     } catch {
                         failures.append((entry.app.name, error.localizedDescription))
                     }
@@ -1358,7 +1571,7 @@ final class AppInstallCoordinator {
                                 await tunnelMonitor.finishLoopbackTransfer(phase3Lease)
                                 self.activeRefresh = nil
                                 self.refreshTask = nil
-                                return
+                                return makeOutcome(wasCancelled: true)
                             } catch {
                                 failures.append((entry.package.app.name, error.localizedDescription))
                             }
@@ -1375,7 +1588,7 @@ final class AppInstallCoordinator {
                         }
                         self.activeRefresh = nil
                         self.refreshTask = nil
-                        return
+                        return makeOutcome(wasCancelled: true)
                     } catch {
                         if phase3Lease.didDisableCellular {
                             await tunnelMonitor.finishLoopbackTransfer(phase3Lease)
@@ -1412,7 +1625,8 @@ final class AppInstallCoordinator {
                     needsIPAImport: false
                 )
             }
-        }
+
+            return makeOutcome(wasCancelled: Task.isCancelled)
     }
 
     /// Opens the interactive Configure & Sign sheet directly from an app's cached IPA (no re-import needed).
@@ -1448,11 +1662,13 @@ final class AppInstallCoordinator {
                 let resolvedIdentity = signingStore.resolveRefreshSigningIdentity(for: app)
                     ?? signingStore.preferredSigningIdentityChoice
                 self.selectedIdentity = resolvedIdentity
-                self.options = Self.refreshOptions(
+                var refreshOpts = Self.refreshOptions(
                     for: app,
                     bundle: inspected,
                     identity: resolvedIdentity ?? .appleID(UUID())
                 )
+                refreshOpts.injectElleKit = signingStore.enableElleKitByDefault
+                self.options = refreshOpts
                 self.phase = .configuring(inspected)
             } catch is CancellationError {
                 // Cancelled by user
@@ -2050,8 +2266,82 @@ final class AppInstallCoordinator {
         )
     }
 
+    func completeActiveOTAInstall() {
+        activeOTAInstaller?.finishNow()
+    }
+
     func returnToConfiguration(_ bundle: InspectedIPABundle) {
         phase = .configuring(bundle)
+    }
+
+    /// Stages one or more user-selected `.dylib`, `.deb`, or `.framework` files into a temporary
+    /// per-install directory and attaches them to `options.injectedTweakURLs`.
+    func attachTweakFiles(from securityScopedURLs: [URL]) -> [String] {
+        var errors: [String] = []
+        let stagingDir: URL
+        if let existing = attachedTweaksStagingDir,
+           FileManager.default.fileExists(atPath: existing.path) {
+            stagingDir = existing
+        } else {
+            do {
+                let created = try IPAPackageManager.makeStagingDirectory(prefix: "Tweaks")
+                attachedTweaksStagingDir = created
+                stagingDirectoriesToClean.append(created)
+                stagingDir = created
+            } catch {
+                return [error.localizedDescription]
+            }
+        }
+
+        for sourceURL in securityScopedURLs {
+            do {
+                let stagedURL = try TweakInjectionEngine.stageAttachedTweak(
+                    from: sourceURL,
+                    into: stagingDir
+                )
+                let stagedCanon = ContainerStorage.canonicalPath(stagedURL.path)
+                let stagedName = stagedURL.lastPathComponent.lowercased()
+                if let existingIndex = options.injectedTweakURLs.firstIndex(where: {
+                    ContainerStorage.canonicalPath($0.path) == stagedCanon
+                        || $0.lastPathComponent.lowercased() == stagedName
+                }) {
+                    options.injectedTweakURLs[existingIndex] = stagedURL
+                } else {
+                    options.injectedTweakURLs.append(stagedURL)
+                }
+            } catch {
+                errors.append(error.localizedDescription)
+            }
+        }
+
+        return errors
+    }
+
+    func removeAttachedTweak(at url: URL) {
+        let targetCanon = ContainerStorage.canonicalPath(url.path)
+        options.injectedTweakURLs.removeAll {
+            ContainerStorage.canonicalPath($0.path) == targetCanon
+        }
+        if let stagingDir = attachedTweaksStagingDir {
+            let stagingPrefix = ContainerStorage.canonicalPath(stagingDir.path) + "/"
+            if targetCanon.hasPrefix(stagingPrefix) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    func clearAttachedTweaks() {
+        let current = options.injectedTweakURLs
+        options.injectedTweakURLs.removeAll()
+        if let stagingDir = attachedTweaksStagingDir {
+            let stagingPrefix = ContainerStorage.canonicalPath(stagingDir.path) + "/"
+            for url in current {
+                let canon = ContainerStorage.canonicalPath(url.path)
+                if canon.hasPrefix(stagingPrefix) {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
     }
 
     func dismissAndCleanup() {
@@ -2065,6 +2355,7 @@ final class AppInstallCoordinator {
     private func cleanupStagingDirectories() {
         let dirs = stagingDirectoriesToClean
         stagingDirectoriesToClean = []
+        attachedTweaksStagingDir = nil
         guard !dirs.isEmpty else { return }
         Task.detached(priority: .utility) {
             for dir in dirs {
@@ -2082,23 +2373,28 @@ final class AppInstallCoordinator {
             let resolvedIdentity = signingStore.resolveRefreshSigningIdentity(for: existing)
                 ?? signingStore.preferredSigningIdentityChoice
             selectedIdentity = resolvedIdentity
-            options = Self.refreshOptions(
+            var refreshOpts = Self.refreshOptions(
                 for: existing,
                 bundle: inspected,
                 identity: resolvedIdentity ?? .appleID(UUID())
             )
+            refreshOpts.injectElleKit = signingStore.enableElleKitByDefault
+            options = refreshOpts
         } else {
             let defaultChoice = signingStore.preferredSigningIdentityChoice
             selectedIdentity = defaultChoice
             options = IPACustomizationOptions.defaults(
                 for: inspected,
-                isAppleID: defaultChoice?.isAppleID ?? false
+                isAppleID: defaultChoice?.isAppleID ?? false,
+                injectElleKit: signingStore.enableElleKitByDefault
             )
         }
         phase = .configuring(inspected)
     }
 
     private func cancelActiveWork() {
+        activeOTAInstaller?.stop()
+        activeOTAInstaller = nil
         activeTask?.cancel()
         activeTask = nil
         endInstallBackgroundTask()
@@ -2500,9 +2796,26 @@ struct AppInstallSheet: View {
 
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var showIconFileImporter = false
+    @State private var showTweakFileImporter = false
+    @State private var showElleKitFileImporter = false
     @State private var showEntitlementsExpanded = false
+    @State private var showLibraryTweaksExpanded = false
     @State private var showAppleIDSignInSheet = false
     @State private var showCertificateImportSheet = false
+    @State private var availableTweaks: [AvailableTweakFile] = []
+    @State private var locatedElleKitURL: URL? = TweakInjectionEngine.locateElleKit()
+    @State private var tweakImportError: String?
+
+    private static var tweakImportContentTypes: [UTType] {
+        var types: [UTType] = [.archive, .framework, .folder, .data]
+        if let deb = UTType(filenameExtension: "deb") {
+            types.insert(deb, at: 0)
+        }
+        if let dylib = UTType(filenameExtension: "dylib") {
+            types.insert(dylib, at: 0)
+        }
+        return types
+    }
 
     var body: some View {
         NavigationStack {
@@ -2552,6 +2865,9 @@ struct AppInstallSheet: View {
                             progress: progress,
                             symbol: "arrow.down.app.fill"
                         )
+
+                    case .otaInstalling(let bundle, let status, let progress):
+                        otaInstallingView(bundle: bundle, status: status, progress: progress)
 
                     case .completed(let installedApp, let iconData):
                         completedView(app: installedApp, iconData: iconData)
@@ -2618,6 +2934,52 @@ struct AppInstallSheet: View {
                 loadCustomIcon(from: url)
             }
         }
+        .background {
+            Color.clear
+                .fileImporter(
+                    isPresented: $showTweakFileImporter,
+                    allowedContentTypes: Self.tweakImportContentTypes,
+                    allowsMultipleSelection: true
+                ) { result in
+                    tweakImportError = nil
+                    switch result {
+                    case .success(let urls):
+                        let errors = coordinator.attachTweakFiles(from: urls)
+                        if !errors.isEmpty {
+                            tweakImportError = errors.joined(separator: "\n")
+                        }
+                        locatedElleKitURL = TweakInjectionEngine.locateElleKit()
+                    case .failure(let error):
+                        tweakImportError = error.localizedDescription
+                    }
+                }
+                .background {
+                    Color.clear
+                        .fileImporter(
+                            isPresented: $showElleKitFileImporter,
+                            allowedContentTypes: Self.tweakImportContentTypes,
+                            allowsMultipleSelection: false
+                        ) { result in
+                            tweakImportError = nil
+                            switch result {
+                            case .success(let urls):
+                                guard let url = urls.first else { return }
+                                do {
+                                    _ = try TweakInjectionEngine.importElleKit(from: url)
+                                    locatedElleKitURL = TweakInjectionEngine.locateElleKit()
+                                } catch {
+                                    tweakImportError = error.localizedDescription
+                                }
+                            case .failure(let error):
+                                tweakImportError = error.localizedDescription
+                            }
+                        }
+                }
+        }
+        .onAppear {
+            availableTweaks = TweakInjectionEngine.discoverAvailableTweaks()
+            locatedElleKitURL = TweakInjectionEngine.locateElleKit()
+        }
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
             Task {
@@ -2639,6 +3001,7 @@ struct AppInstallSheet: View {
         case .signing: "Signing"
         case .uploading: "Uploading"
         case .installing: "Installing"
+        case .otaInstalling: "OTA Install"
         case .completed: "Installed"
         case .failed: "Install Error"
         }
@@ -3092,8 +3455,177 @@ struct AppInstallSheet: View {
                 Text("Entitlements & Capabilities")
             }
 
+            // MARK: Tweaks (.dylib & .deb Injection)
+            Section {
+                if !coordinator.options.injectedTweakURLs.isEmpty {
+                    ForEach(coordinator.options.injectedTweakURLs, id: \.self) { tweakURL in
+                        attachedTweakRow(for: tweakURL)
+                    }
+                    .onDelete { offsets in
+                        let urlsToRemove = offsets.map { coordinator.options.injectedTweakURLs[$0] }
+                        for url in urlsToRemove {
+                            coordinator.removeAttachedTweak(at: url)
+                        }
+                    }
+                }
+
+                Button {
+                    showTweakFileImporter = true
+                } label: {
+                    Label(
+                        coordinator.options.injectedTweakURLs.isEmpty
+                            ? "Attach Tweaks (.dylib / .deb)"
+                            : "Attach More Tweaks (.dylib / .deb)",
+                        systemImage: "plus.circle.fill"
+                    )
+                    .font(.subheadline.weight(.medium))
+                }
+
+                if coordinator.options.injectedTweakURLs.count > 1 {
+                    Button(role: .destructive) {
+                        coordinator.clearAttachedTweaks()
+                    } label: {
+                        Label("Clear All Tweaks", systemImage: "trash")
+                            .font(.subheadline)
+                    }
+                }
+
+                if let tweakImportError {
+                    Text(tweakImportError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                Toggle(isOn: $bindableCoordinator.options.injectElleKit) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Inject ElleKit")
+                        Text("Auto-embeds ElleKit & rewrites Substrate paths when tweaks are attached")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if coordinator.options.injectElleKit {
+                    HStack(spacing: 8) {
+                        if let elleKitURL = locatedElleKitURL {
+                            Label("ElleKit Ready (\(elleKitURL.lastPathComponent))", systemImage: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else {
+                            Label("ElleKit runtime not imported", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button("Import…") {
+                                showElleKitFileImporter = true
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+                    }
+                }
+
+                if !availableTweaks.isEmpty {
+                    DisclosureGroup(
+                        "Tweaks Library (\(availableTweaks.count))",
+                        isExpanded: $showLibraryTweaksExpanded
+                    ) {
+                        ForEach(availableTweaks) { tweak in
+                            let isSelected = coordinator.options.injectedTweakURLs.contains {
+                                ContainerStorage.canonicalPath($0.path) == ContainerStorage.canonicalPath(tweak.url.path)
+                            }
+                            Button {
+                                toggleTweakSelection(tweak.url)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.45))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(tweak.name)
+                                            .font(.subheadline)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            Text(tweak.kind.badgeLabel)
+                                            if let folder = tweak.folderName {
+                                                Text("• \(folder)")
+                                            }
+                                            if tweak.isElleKit {
+                                                Text("• Runtime")
+                                            }
+                                        }
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("Tweaks")
+                    if !coordinator.options.injectedTweakURLs.isEmpty {
+                        Spacer()
+                        Text("\(coordinator.options.injectedTweakURLs.count) Attached")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } footer: {
+                Text("Attach any number of .dylib files or .deb packages. .deb packages are automatically unpacked (including dylibs, frameworks, and resource bundles) and injected before signing.")
+            }
+
+            // MARK: Pre-Signing Audit Checks
+            if signingStore.enableSigningAudit {
+                let auditReport = SigningAuditEngine.audit(
+                    bundle: bundle,
+                    options: coordinator.options,
+                    identityChoice: coordinator.selectedIdentity,
+                    signingStore: signingStore,
+                    pairingStore: pairingStore
+                )
+
+                Section {
+                    ForEach(auditReport.checks) { check in
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: auditIconName(for: check.severity))
+                                .foregroundStyle(auditColor(for: check.severity))
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(check.title)
+                                    .font(.subheadline.weight(.medium))
+                                Text(check.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 1)
+                    }
+                } header: {
+                    HStack {
+                        Text("Signing Audit")
+                        Spacer()
+                        Text(auditReport.summaryText)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(
+                                auditReport.hasBlockingErrors
+                                    ? .red
+                                    : (auditReport.warnings.isEmpty ? .green : .orange)
+                            )
+                    }
+                }
+            }
+
             // MARK: Device Transport Readiness & Sign Button
             Section {
+                let directReady = pairingStore.isPaired && tunnelMonitor.status.hasAnyTunnelInterface
+                let willUseOTA = !directReady && signingStore.enableOTAFallback
+
                 HStack {
                     Label(
                         "Loopback VPN",
@@ -3141,6 +3673,25 @@ struct AppInstallSheet: View {
                         .foregroundStyle(.secondary)
                 }
 
+                if signingStore.enableOTAFallback {
+                    let otaValid = SemiLocalOTAInstaller.validateManifestEndpoint(signingStore.otaManifestEndpointURL) != nil
+                    HStack {
+                        Label(
+                            "Semi-Local OTA Fallback",
+                            systemImage: otaValid ? "arrow.down.circle.fill" : "exclamationmark.triangle.fill"
+                        )
+                        .foregroundStyle(otaValid ? (willUseOTA ? .blue : .green) : .orange)
+                        Spacer()
+                        Text(
+                            !otaValid
+                                ? "Invalid Relay URL"
+                                : (willUseOTA ? "Active Fallback" : "Standby")
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
                 Button {
                     coordinator.beginSignAndInstall(
                         bundle: bundle,
@@ -3151,8 +3702,13 @@ struct AppInstallSheet: View {
                 } label: {
                     HStack {
                         Spacer()
-                        Label("Sign & Install \(coordinator.options.customAppName.isEmpty ? bundle.originalAppName : coordinator.options.customAppName)", systemImage: "signature")
-                            .font(.headline)
+                        Label(
+                            willUseOTA
+                                ? "Sign & Install via OTA"
+                                : "Sign & Install \(coordinator.options.customAppName.isEmpty ? bundle.originalAppName : coordinator.options.customAppName)",
+                            systemImage: willUseOTA ? "arrow.down.circle.fill" : "signature"
+                        )
+                        .font(.headline)
                         Spacer()
                     }
                     .padding(.vertical, 6)
@@ -3161,7 +3717,10 @@ struct AppInstallSheet: View {
             } header: {
                 Text("Installation Transport")
             } footer: {
-                if tunnelMonitor.isCellularOnly {
+                let directReady = pairingStore.isPaired && tunnelMonitor.status.hasAnyTunnelInterface
+                if !directReady && signingStore.enableOTAFallback {
+                    Text("Direct RPPairing / Loopback VPN is unavailable. SideCove will host the signed IPA locally on 127.0.0.1 and hand off installation to iOS via itms-services.")
+                } else if tunnelMonitor.isCellularOnly {
                     if tunnelMonitor.allowCellularSideloading {
                         Text("SideCove will finish signing over Cellular Data first, then briefly use Airplane Mode for the local loopback install so iOS accepts the connection.")
                     } else {
@@ -3305,6 +3864,185 @@ struct AppInstallSheet: View {
             Spacer()
         }
         .padding()
+    }
+
+    private func otaInstallingView(
+        bundle: InspectedIPABundle,
+        status: String,
+        progress: Double?
+    ) -> some View {
+        VStack(spacing: 22) {
+            Spacer()
+
+            appIconPreview(
+                iconData: coordinator.options.customIconPNGData ?? bundle.iconData,
+                size: 84
+            )
+            .overlay(alignment: .bottomTrailing) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(7)
+                    .background(Color.accentColor, in: Circle())
+                    .offset(x: 6, y: 6)
+            }
+
+            VStack(spacing: 6) {
+                Text("Installing via Semi-Local OTA")
+                    .font(.title3.bold())
+                Text(status)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+            }
+
+            if let progress {
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+                    .padding(.horizontal, 36)
+            } else {
+                ProgressView()
+                    .controlSize(.regular)
+            }
+
+            Text("Keep SideCove open while iOS downloads the signed IPA from 127.0.0.1.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 28)
+
+            Button {
+                coordinator.completeActiveOTAInstall()
+            } label: {
+                Text("Done — Installing on Home Screen")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+            }
+            .buttonStyle(.bordered)
+            .padding(.horizontal, 28)
+
+            Spacer()
+        }
+        .padding()
+    }
+
+    @ViewBuilder
+    private func attachedTweakRow(for tweakURL: URL) -> some View {
+        let kind = TweakFileKind.from(url: tweakURL) ?? .dylib
+        let fileName = tweakURL.lastPathComponent
+        let baseName = tweakURL.deletingPathExtension().lastPathComponent
+        let displayName = baseName.isEmpty ? fileName : baseName
+        let isElleKit = kind != .deb && TweakInjectionEngine.isElleKitFileName(fileName)
+        let sizeText = formattedFileSize(for: tweakURL)
+
+        HStack(spacing: 10) {
+            Image(systemName: kind.systemImage)
+                .font(.body)
+                .foregroundStyle(tweakBadgeColor(for: kind))
+                .frame(width: 24)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(displayName)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                HStack(spacing: 6) {
+                    Text(kind.badgeLabel)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tweakBadgeColor(for: kind))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(tweakBadgeColor(for: kind).opacity(0.12), in: Capsule())
+
+                    if kind == .deb {
+                        Text("Auto-unpacked")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if isElleKit {
+                        Text("Runtime")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let sizeText {
+                        Text("• \(sizeText)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                coordinator.removeAttachedTweak(at: tweakURL)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.body)
+                    .foregroundStyle(.secondary.opacity(0.75))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Remove \(fileName)")
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func tweakBadgeColor(for kind: TweakFileKind) -> Color {
+        switch kind {
+        case .dylib:
+            return .accentColor
+        case .deb:
+            return .purple
+        case .framework:
+            return .indigo
+        }
+    }
+
+    private func formattedFileSize(for url: URL) -> String? {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey]),
+              values.isDirectory != true,
+              let size = values.fileSize,
+              size > 0 else {
+            return nil
+        }
+        return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+    }
+
+    private func toggleTweakSelection(_ url: URL) {
+        let targetCanon = ContainerStorage.canonicalPath(url.path)
+        if coordinator.options.injectedTweakURLs.contains(where: {
+            ContainerStorage.canonicalPath($0.path) == targetCanon
+        }) {
+            coordinator.removeAttachedTweak(at: url)
+        } else {
+            coordinator.options.injectedTweakURLs.append(url)
+        }
+    }
+
+    private func auditIconName(for severity: SigningAuditSeverity) -> String {
+        switch severity {
+        case .pass:
+            return "checkmark.circle.fill"
+        case .warning:
+            return "exclamationmark.triangle.fill"
+        case .error:
+            return "xmark.octagon.fill"
+        }
+    }
+
+    private func auditColor(for severity: SigningAuditSeverity) -> Color {
+        switch severity {
+        case .pass:
+            return .green
+        case .warning:
+            return .orange
+        case .error:
+            return .red
+        }
     }
 
     // MARK: - Stage 7: Completed View

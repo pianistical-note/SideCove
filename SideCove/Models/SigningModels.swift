@@ -267,11 +267,11 @@ struct AppleIDAccount: Identifiable, Codable, Hashable, Sendable {
         return "\(registeredAppIDsCount) (Unlimited)"
     }
 
-    var appSlotsSummary: String {
+    func appSlotsSummary(activeCount: Int) -> String {
         if let maxSlots = accountTier.maxAppSlots {
-            return "0 / \(maxSlots)"
+            return "\(activeCount) / \(maxSlots)"
         }
-        return "0 / Unlimited"
+        return "\(activeCount) / Unlimited"
     }
 }
 

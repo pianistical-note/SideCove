@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import SideCoveJITCore
 
 // MARK: - Container Errors
 
@@ -122,6 +123,38 @@ nonisolated struct ContainerAppConfiguration: Codable, Hashable, Sendable {
     var isHidden: Bool = false
     var isLocked: Bool = false
     var customEnvironment: [String: String] = [:]
+    /// When true, SideCove attaches `SideCoveJITHelper.appex` before loading the guest binary.
+    var enableJITOnLaunch: Bool = false
+    /// Optional TXM script filename override (`universal.js`, `legacy.js`, or custom script name).
+    var jitScriptName: String? = nil
+    /// Optional TXM override mode for this containerized app.
+    var jitTXMOverride: TXMOverrideMode? = nil
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.signingMode = try c.decodeIfPresent(ContainerSigningMode.self, forKey: .signingMode) ?? .jitlessZsign
+        self.preferredSigningIdentity = try c.decodeIfPresent(SigningIdentityChoice.self, forKey: .preferredSigningIdentity)
+        self.preferredCertificateID = try c.decodeIfPresent(UUID.self, forKey: .preferredCertificateID)
+        self.dataIsolationMode = try c.decodeIfPresent(ContainerDataIsolationMode.self, forKey: .dataIsolationMode) ?? .strictContainer
+        self.keychainIsolationMode = try c.decodeIfPresent(ContainerKeychainIsolationMode.self, forKey: .keychainIsolationMode) ?? .namespacedPrefix
+        self.spoofBundleIdentifier = try c.decodeIfPresent(Bool.self, forKey: .spoofBundleIdentifier) ?? true
+        self.spoofDeviceModel = try c.decodeIfPresent(String.self, forKey: .spoofDeviceModel)
+        self.hideHostContainerFromGuest = try c.decodeIfPresent(Bool.self, forKey: .hideHostContainerFromGuest) ?? true
+        self.enableTweakInjection = try c.decodeIfPresent(Bool.self, forKey: .enableTweakInjection) ?? true
+        self.tweakFolderName = try c.decodeIfPresent(String.self, forKey: .tweakFolderName)
+        self.loadGlobalTweaks = try c.decodeIfPresent(Bool.self, forKey: .loadGlobalTweaks) ?? true
+        self.fixBlackScreen = try c.decodeIfPresent(Bool.self, forKey: .fixBlackScreen) ?? false
+        self.fixFilePicker = try c.decodeIfPresent(Bool.self, forKey: .fixFilePicker) ?? true
+        self.bypassOrientationLock = try c.decodeIfPresent(Bool.self, forKey: .bypassOrientationLock) ?? false
+        self.isHidden = try c.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
+        self.isLocked = try c.decodeIfPresent(Bool.self, forKey: .isLocked) ?? false
+        self.customEnvironment = try c.decodeIfPresent([String: String].self, forKey: .customEnvironment) ?? [:]
+        self.enableJITOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .enableJITOnLaunch) ?? false
+        self.jitScriptName = try c.decodeIfPresent(String.self, forKey: .jitScriptName)
+        self.jitTXMOverride = try c.decodeIfPresent(TXMOverrideMode.self, forKey: .jitTXMOverride)
+    }
 
     var effectivePreferredSigningIdentity: SigningIdentityChoice? {
         preferredSigningIdentity ?? preferredCertificateID.map { .certificate($0) }
@@ -343,6 +376,14 @@ nonisolated struct ContainerLaunchTicket: Codable, Hashable, Sendable {
     var launchURLString: String?
     var didStartExecution: Bool
     var didCompleteBootstrap: Bool
+    /// Optional Mode 2 JIT launch parameters snapshotted before cold-boot handoff.
+    var enableJIT: Bool? = nil
+    var jitScriptName: String? = nil
+    var jitScriptSource: String? = nil
+    var jitTXMOverride: TXMOverrideMode? = nil
+    var jitDeviceAddress: String? = nil
+    var jitRSDPort: UInt16? = nil
+    var jitHostName: String? = nil
 }
 
 nonisolated struct ContainerCrashRecord: Identifiable, Codable, Hashable, Sendable {

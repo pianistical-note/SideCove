@@ -8,6 +8,7 @@
 import Darwin
 import Foundation
 import Observation
+import SideCoveJITCore
 import UIKit
 import Zsign
 
@@ -563,6 +564,18 @@ final class ContainerStore {
         syncManifestToDisk(for: apps[index])
     }
 
+    func setJITOnLaunch(_ enabled: Bool, for appID: UUID) {
+        updateConfiguration(for: appID) { config in
+            config.enableJITOnLaunch = enabled
+        }
+    }
+
+    func setJITScript(_ scriptName: String?, for appID: UUID) {
+        updateConfiguration(for: appID) { config in
+            config.jitScriptName = scriptName
+        }
+    }
+
     @discardableResult
     func patchApp(id: UUID) async throws -> ContainerPatchReport {
         guard let index = apps.firstIndex(where: { $0.id == id }) else {
@@ -826,10 +839,34 @@ final class ContainerStore {
         id: UUID,
         signingStore: SigningStore,
         pairingStore: RPPairingStore? = nil,
-        launchURL: URL? = nil
+        tunnelVPNMonitor: TunnelVPNMonitor? = nil,
+        jitCoordinator: JITCoordinator? = nil,
+        launchURL: URL? = nil,
+        overrideEnableJIT: Bool? = nil
     ) {
         guard launchingAppID == nil, !isBusy, activeDownload == nil else { return }
         guard let app = apps.first(where: { $0.id == id }) else { return }
+
+        let wantsJIT = overrideEnableJIT
+            ?? (app.configuration.enableJITOnLaunch || app.configuration.signingMode == .jitBypass)
+        if wantsJIT {
+            if let pairingStore, !pairingStore.isPaired {
+                activeAlert = ContainerAlertMessage(
+                    title: "Remote Pairing Required",
+                    message: JITError.missingPairingFile.localizedDescription
+                )
+                return
+            }
+            #if !targetEnvironment(simulator)
+            if !JITProcessSecurity.currentProcessHasGetTaskAllow() {
+                activeAlert = ContainerAlertMessage(
+                    title: "JIT Unavailable",
+                    message: JITError.missingGetTaskAllow.localizedDescription
+                )
+                return
+            }
+            #endif
+        }
 
         if app.configuration.signingMode == .jitBypass {
             Task {
@@ -837,7 +874,10 @@ final class ContainerStore {
                     id: id,
                     signingStore: signingStore,
                     pairingStore: pairingStore,
-                    launchURL: launchURL
+                    tunnelVPNMonitor: tunnelVPNMonitor,
+                    jitCoordinator: jitCoordinator,
+                    launchURL: launchURL,
+                    overrideEnableJIT: overrideEnableJIT
                 )
             }
             return
@@ -855,8 +895,11 @@ final class ContainerStore {
                     id: id,
                     signingStore: signingStore,
                     pairingStore: pairingStore,
+                    tunnelVPNMonitor: tunnelVPNMonitor,
+                    jitCoordinator: jitCoordinator,
                     signingIdentity: signingIdentity,
-                    launchURL: launchURL
+                    launchURL: launchURL,
+                    overrideEnableJIT: overrideEnableJIT
                 )
             }
         }
@@ -869,8 +912,11 @@ final class ContainerStore {
         id: UUID,
         signingStore: SigningStore,
         pairingStore: RPPairingStore? = nil,
+        tunnelVPNMonitor: TunnelVPNMonitor? = nil,
+        jitCoordinator: JITCoordinator? = nil,
         signingIdentity: SigningIdentityChoice? = nil,
-        launchURL: URL? = nil
+        launchURL: URL? = nil,
+        overrideEnableJIT: Bool? = nil
     ) async {
         guard launchingAppID == nil, !isBusy, activeDownload == nil else { return }
         launchingAppID = id
@@ -882,7 +928,10 @@ final class ContainerStore {
                 launchURL: launchURL,
                 signingStore: signingStore,
                 pairingStore: pairingStore,
-                signingIdentity: signingIdentity
+                tunnelVPNMonitor: tunnelVPNMonitor,
+                jitCoordinator: jitCoordinator,
+                signingIdentity: signingIdentity,
+                overrideEnableJIT: overrideEnableJIT
             )
             if !inMemoryOnly {
                 ContainerCrashGuard.armNextLaunch(prepared.ticket)
@@ -911,7 +960,10 @@ final class ContainerStore {
         launchURL: URL? = nil,
         signingStore: SigningStore,
         pairingStore: RPPairingStore? = nil,
+        tunnelVPNMonitor: TunnelVPNMonitor? = nil,
+        jitCoordinator: JITCoordinator? = nil,
         signingIdentity: SigningIdentityChoice? = nil,
+        overrideEnableJIT: Bool? = nil,
         forceResign: Bool = false
     ) async throws -> ContainerPreparedLaunch {
         guard let index = apps.firstIndex(where: { $0.id == appID }) else {
@@ -942,8 +994,11 @@ final class ContainerStore {
                 applicableTweaks: applicable,
                 signingStore: signingStore,
                 pairingStore: pairingStore,
+                tunnelVPNMonitor: tunnelVPNMonitor,
+                jitCoordinator: jitCoordinator,
                 preferredSigningIdentity: resolvedIdentity,
                 launchURL: launchURL,
+                overrideEnableJIT: overrideEnableJIT,
                 forceResign: forceResign,
                 onProgress: makeProgressHandler()
             )
@@ -1087,6 +1142,7 @@ final class ContainerStore {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(snapshot)
             try data.write(to: url, options: .atomic)
+            SideCoveAppShortcutsProvider.refreshRegisteredParameters()
         } catch {
             // Best-effort persistence; per-app manifests inside Documents/Applications remain authoritative.
         }

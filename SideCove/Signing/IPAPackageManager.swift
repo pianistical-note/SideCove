@@ -181,8 +181,14 @@ nonisolated struct IPACustomizationOptions: Hashable, Sendable {
     var addGetTaskAllow: Bool
     var addIncreasedMemoryLimit: Bool
     var addExtendedVirtualAddressing: Bool
+    var injectElleKit: Bool = false
+    var injectedTweakURLs: [URL] = []
 
-    static func defaults(for bundle: InspectedIPABundle, isAppleID: Bool) -> IPACustomizationOptions {
+    static func defaults(
+        for bundle: InspectedIPABundle,
+        isAppleID: Bool,
+        injectElleKit: Bool = false
+    ) -> IPACustomizationOptions {
         IPACustomizationOptions(
             customAppName: bundle.originalAppName,
             customBundleIdentifier: bundle.originalBundleIdentifier,
@@ -191,7 +197,9 @@ nonisolated struct IPACustomizationOptions: Hashable, Sendable {
             extensionHandling: isAppleID ? .onlyRegisterMainBundle : .keepAppExtensions,
             addGetTaskAllow: bundle.hasGetTaskAllow || isAppleID,
             addIncreasedMemoryLimit: bundle.hasIncreasedMemoryLimit,
-            addExtendedVirtualAddressing: bundle.hasExtendedVirtualAddressing
+            addExtendedVirtualAddressing: bundle.hasExtendedVirtualAddressing,
+            injectElleKit: injectElleKit,
+            injectedTweakURLs: []
         )
     }
 

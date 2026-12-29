@@ -8,6 +8,7 @@
 import Darwin
 import Foundation
 import MachO
+import SideCoveJITCore
 import Zsign
 
 // MARK: - Launch Guard & Crash-Loop Prevention
@@ -379,8 +380,11 @@ enum ContainerGuestLoader {
         applicableTweaks: [ContainerTweakItem],
         signingStore: SigningStore,
         pairingStore: RPPairingStore? = nil,
+        tunnelVPNMonitor: TunnelVPNMonitor? = nil,
+        jitCoordinator: JITCoordinator? = nil,
         preferredSigningIdentity: SigningIdentityChoice? = nil,
         launchURL: URL? = nil,
+        overrideEnableJIT: Bool? = nil,
         forceResign: Bool = false,
         onProgress: (@Sendable (ContainerOperationProgress) -> Void)? = nil
     ) async throws -> ContainerPreparedLaunch {
@@ -530,6 +534,35 @@ enum ContainerGuestLoader {
             guestMinOSVersion: postSignInspection.minOSVersion ?? 0
         )
 
+        let shouldEnableJIT = overrideEnableJIT
+            ?? (workingApp.configuration.enableJITOnLaunch || workingApp.configuration.signingMode == .jitBypass)
+
+        var jitScriptName: String? = workingApp.configuration.jitScriptName
+        var jitScriptSource: String? = nil
+        var jitTXMOverride: TXMOverrideMode? = workingApp.configuration.jitTXMOverride
+        if shouldEnableJIT {
+            let resolvedSelection: JITScriptSelection
+            if let jitCoordinator {
+                resolvedSelection = jitCoordinator.resolveScriptSelection(
+                    bundleID: workingApp.bundleIdentifier,
+                    explicitName: workingApp.configuration.jitScriptName
+                )
+                if jitTXMOverride == nil {
+                    jitTXMOverride = jitCoordinator.txmOverride
+                }
+            } else if let name = workingApp.configuration.jitScriptName,
+                      let bundled = JITScriptSelection.fromBundledName(name) {
+                resolvedSelection = bundled
+            } else {
+                resolvedSelection = .universal
+            }
+            jitScriptName = resolvedSelection.displayName
+            if case .customSource(_, let source) = resolvedSelection {
+                jitScriptSource = source
+            }
+        }
+
+        let resolvedDeviceAddress = tunnelVPNMonitor?.peerHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let ticket = ContainerLaunchTicket(
             launchID: UUID(),
             appID: workingApp.id,
@@ -541,7 +574,14 @@ enum ContainerGuestLoader {
             requestedAt: Date(),
             launchURLString: launchURL?.absoluteString,
             didStartExecution: false,
-            didCompleteBootstrap: false
+            didCompleteBootstrap: false,
+            enableJIT: shouldEnableJIT ? true : nil,
+            jitScriptName: shouldEnableJIT ? jitScriptName : nil,
+            jitScriptSource: shouldEnableJIT ? jitScriptSource : nil,
+            jitTXMOverride: shouldEnableJIT ? jitTXMOverride : nil,
+            jitDeviceAddress: shouldEnableJIT && (resolvedDeviceAddress?.isEmpty == false) ? resolvedDeviceAddress : nil,
+            jitRSDPort: shouldEnableJIT ? tunnelVPNMonitor?.peerPort : nil,
+            jitHostName: shouldEnableJIT ? pairingStore?.effectiveHostName : nil
         )
 
         return ContainerPreparedLaunch(
@@ -668,16 +708,19 @@ enum ContainerGuestLoader {
             imageHeaderAddress: entry.headerAddress
         )
 
-        // 5. Load enabled tweaks (isolated per tweak so one bad dylib reports diagnostics clearly)
+        // 5. Load enabled tweaks (isolated per tweak so one bad dylib reports diagnostics clearly).
+        // Load ElleKit first whenever present so substrate-dependent tweaks resolve its symbols.
         var tweakResults: [ContainerTweakLoadResult] = []
         if !context.tweakURLs.isEmpty {
             ContainerCrashGuard.setBootstrapStage("dlopen-tweaks")
+            let orderedTweakURLs = context.tweakURLs.filter { TweakInjectionEngine.isElleKitFileName($0.lastPathComponent) }
+                + context.tweakURLs.filter { !TweakInjectionEngine.isElleKitFileName($0.lastPathComponent) }
             onProgress?(ContainerOperationProgress(
                 stage: "Loading Tweaks",
-                detail: "Injecting \(context.tweakURLs.count) tweak(s)…",
+                detail: "Injecting \(orderedTweakURLs.count) tweak(s)…",
                 fractionCompleted: 0.85
             ))
-            for tweakURL in context.tweakURLs {
+            for tweakURL in orderedTweakURLs {
                 let binaryPath = resolveTweakBinaryPath(for: tweakURL)
                 if dlopen(binaryPath, RTLD_GLOBAL | RTLD_NOW) != nil {
                     tweakResults.append(ContainerTweakLoadResult(
@@ -777,6 +820,7 @@ nonisolated enum ContainerBootstrap {
     }
 
     private nonisolated(unsafe) static var activeGuestTicket: ContainerLaunchTicket?
+    private nonisolated(unsafe) static var activeJITAttachment: ContainerJITAttachment?
 
     private static let guestUncaughtExceptionHandler: @convention(c) (NSException) -> Void = { exception in
         if let ticket = ContainerBootstrap.activeGuestTicket {
@@ -876,6 +920,20 @@ nonisolated enum ContainerBootstrap {
             NSSetUncaughtExceptionHandler(guestUncaughtExceptionHandler)
             ContainerCrashGuard.armCrashDiagnostics(for: ticket)
 
+            // Mode 2 JIT: If JIT is enabled for this containerized launch, attach SideCoveJITHelper.appex
+            // and wait for CS_DEBUGGED BEFORE activating guest hooks or loading the guest Mach-O binary.
+            let shouldEnableJIT = (ticket.enableJIT == true)
+                || app.configuration.enableJITOnLaunch
+                || (app.configuration.signingMode == .jitBypass)
+            if shouldEnableJIT {
+                ContainerCrashGuard.setBootstrapStage("jit-attach")
+                try attachContainerJITIfNeeded(
+                    ticket: ticket,
+                    app: app,
+                    hostSnapshot: hostSnapshot
+                )
+            }
+
             let loaded = try ContainerGuestLoader.loadInProcess(prepared: prepared)
             Zsign.rearmContainerCrashSignalHandlers()
             ContainerCrashGuard.setBootstrapStage("invoke-main")
@@ -894,6 +952,8 @@ nonisolated enum ContainerBootstrap {
             }
             Darwin.exit(exitCode)
         } catch {
+            activeJITAttachment?.stop()
+            activeJITAttachment = nil
             ContainerCrashGuard.disarmCrashDiagnostics()
             activeGuestTicket = nil
             ContainerRuntimeHooks.deactivate()
@@ -901,6 +961,69 @@ nonisolated enum ContainerBootstrap {
                 ticket: ticket,
                 reason: error.localizedDescription
             )
+        }
+    }
+
+    private static func attachContainerJITIfNeeded(
+        ticket: ContainerLaunchTicket,
+        app: ContainerAppRecord,
+        hostSnapshot: ContainerHostSnapshot
+    ) throws {
+        guard let appSupportURL = hostSnapshot.hostAppSupportURL else {
+            throw JITError.missingPairingFile
+        }
+        let pairingURL = appSupportURL
+            .appendingPathComponent("SideCove", isDirectory: true)
+            .appendingPathComponent("rp_pairing_file.plist", isDirectory: false)
+        guard FileManager.default.fileExists(atPath: pairingURL.path),
+              let pairingData = try? Data(contentsOf: pairingURL),
+              !pairingData.isEmpty else {
+            throw JITError.missingPairingFile
+        }
+
+        let endpointConfig = JITEndpointConfiguration(
+            deviceAddress: ticket.jitDeviceAddress ?? JITEndpointConfiguration.defaultDeviceAddress,
+            rsdPort: ticket.jitRSDPort ?? JITEndpointConfiguration.defaultRSDPort,
+            automaticallyDiscoverRSDPort: true,
+            hostName: ticket.jitHostName ?? JITEndpointConfiguration.defaultHostName,
+            connectionTimeoutSeconds: 5.0
+        )
+
+        let scriptSelection: JITScriptSelection
+        if let customSource = ticket.jitScriptSource, !customSource.isEmpty {
+            scriptSelection = .customSource(name: ticket.jitScriptName ?? "custom.js", source: customSource)
+        } else if let scriptName = ticket.jitScriptName ?? app.configuration.jitScriptName,
+                  let bundled = JITScriptSelection.fromBundledName(scriptName) {
+            scriptSelection = bundled
+        } else if let scriptName = ticket.jitScriptName ?? app.configuration.jitScriptName {
+            let scriptFile = appSupportURL
+                .appendingPathComponent("SideCove", isDirectory: true)
+                .appendingPathComponent("JITScripts", isDirectory: true)
+                .appendingPathComponent(scriptName, isDirectory: false)
+            if let source = try? String(contentsOf: scriptFile, encoding: .utf8),
+               !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                scriptSelection = .customSource(name: scriptName, source: source)
+            } else {
+                scriptSelection = .universal
+            }
+        } else {
+            scriptSelection = .universal
+        }
+
+        let txmOverride = ticket.jitTXMOverride ?? app.configuration.jitTXMOverride ?? .automatic
+
+        do {
+            let attachment = try ContainerJITLauncher.startAndWaitForAttach(
+                hostSnapshot: hostSnapshot,
+                targetBundleID: ticket.bundleIdentifier,
+                pairingFileData: pairingData,
+                endpointConfiguration: endpointConfig,
+                scriptSelection: scriptSelection,
+                txmOverride: txmOverride
+            )
+            activeJITAttachment = attachment
+        } catch is AlreadyDebuggedPreTXMNotice {
+            // Process is already debugged on pre-TXM (e.g., running from Xcode).
         }
     }
 
