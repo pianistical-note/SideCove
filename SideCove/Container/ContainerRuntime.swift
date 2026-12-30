@@ -218,6 +218,13 @@ nonisolated enum ContainerCrashGuard {
                     summaryParts.append(kind)
                 }
                 summaryParts.append("at stage '\(stage)'")
+                if let mainThread = kv["main_thread"] {
+                    if mainThread == "1" {
+                        summaryParts.append("(main thread)")
+                    } else if mainThread == "0" {
+                        summaryParts.append("(background thread)")
+                    }
+                }
                 if let detail = kv["detail"], !detail.isEmpty {
                     summaryParts.append("(\(detail))")
                 }
@@ -347,7 +354,7 @@ nonisolated struct ContainerLoadedGuest: @unchecked Sendable {
     /// Note: For standard UIKit apps, `main` calls `UIApplicationMain` and does not return.
     @discardableResult
     func invokeEntryPoint(arguments: [String]? = nil) -> Int32 {
-        let argvStrings = arguments ?? [context.guestExecutableURL.path]
+        let argvStrings = arguments ?? ([context.guestExecutableURL.path] + Array(CommandLine.arguments.dropFirst()))
         var cStrings: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
         cStrings.append(nil)
         defer {

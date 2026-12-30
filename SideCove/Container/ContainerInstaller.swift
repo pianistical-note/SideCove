@@ -133,7 +133,11 @@ nonisolated enum ContainerInstaller {
         }
         try FileManager.default.moveItem(at: stagedAppURL, to: destinationURL)
 
-        // 6. Initialize or preserve Data Profiles & App Group containers
+        // 6. Initialize or preserve Data Profiles & App Group containers.
+        //    When updating an existing app in-place, clear volatile version-dependent caches
+        //    (`Library/Caches`, `Library/Saved Application State`, non-symlink `tmp`, and App Group
+        //    `Library/Caches`) while preserving all user data, logins, preferences, cookies, and Keychain.
+        let isUpdatingExistingApp = (resolvedExisting != nil)
         var profiles = resolvedExisting?.dataProfiles ?? []
         if profiles.isEmpty {
             profiles = [ContainerDataProfile.makeDefault()]
@@ -142,11 +146,20 @@ nonisolated enum ContainerInstaller {
 
         for profile in profiles {
             if let rootURL = profile.rootURL {
+                if isUpdatingExistingApp {
+                    ContainerStorage.clearEphemeralCaches(at: rootURL)
+                }
                 try ContainerStorage.ensureDataProfileSandbox(at: rootURL)
             }
         }
-        for groupID in metadata.appGroupIdentifiers {
-            _ = try ContainerStorage.ensureAppGroupSandbox(groupIdentifier: groupID)
+        let allAppGroups = Set((resolvedExisting?.appGroupIdentifiers ?? []) + metadata.appGroupIdentifiers)
+        for groupID in allAppGroups {
+            if isUpdatingExistingApp {
+                ContainerStorage.clearAppGroupCaches(groupIdentifier: groupID)
+            }
+            if metadata.appGroupIdentifiers.contains(groupID) {
+                _ = try ContainerStorage.ensureAppGroupSandbox(groupIdentifier: groupID)
+            }
         }
 
         // 7. Extract and cache app icon in Application Support/SideCove/ContainerIcons/

@@ -330,9 +330,16 @@ nonisolated enum ContainerRuntimeHooks {
             hostBundlePath: context.hostSnapshot.hostBundleURL.path
         )
         Zsign.setContainerBootstrapStage("install-sdk-compat")
+        // Only spoof process-global dyld SDK queries when the guest lacks a
+        // UIApplicationSceneManifest (legacy pre-scene apps that would otherwise hit
+        // iOS 27's mandatory UIScene lifecycle trap) or when Fix Black Screen is enabled.
+        // Modern scene-based apps keep the host's native dyld SDK/minos state so UIKit,
+        // Foundation, and Swift bridging never observe a mid-process SDK version flip.
+        let guestHasSceneManifest = context.guestBundle.infoDictionary?["UIApplicationSceneManifest"] != nil
+        let shouldSpoofGuestSDK = !guestHasSceneManifest || context.app.configuration.fixBlackScreen
         Zsign.installGuestSDKCompatibilityHooks(
-            guestSDKVersion: context.guestSDKVersion,
-            guestMinOSVersion: context.guestMinOSVersion
+            guestSDKVersion: shouldSpoofGuestSDK ? context.guestSDKVersion : 0,
+            guestMinOSVersion: 0
         )
         Zsign.installGuestMetalHooks()
         Zsign.installGuestDead10ccFix()
@@ -343,30 +350,28 @@ nonisolated enum ContainerRuntimeHooks {
     /// finished `dlopen`, preventing bundled sideload-fix dylibs (such as `zxPluginsInject`) from
     /// silently replacing SideCove's sandbox hooks without chaining to `%orig`.
     static func reassertPostLoadHooks() {
-        let snapshot: (isStrict: Bool, containerIMP: IMP?, defaultsIMP: IMP?) = stateLock.withLock { state in
-            let strict = state.activeContext?.app.configuration.dataIsolationMode == .strictContainer
-            return (strict, state.expectedContainerURLIMP, state.expectedStandardDefaultsIMP)
-        }
-        guard snapshot.isStrict else {
-            return
-        }
+        stateLock.withLock { state in
+            guard state.activeContext?.app.configuration.dataIsolationMode == .strictContainer else {
+                return
+            }
 
-        if let expectedContainerIMP = snapshot.containerIMP,
-           let method = class_getInstanceMethod(
-               FileManager.self,
-               #selector(FileManager.containerURL(forSecurityApplicationGroupIdentifier:))
-           ),
-           method_getImplementation(method) != expectedContainerIMP {
-            method_setImplementation(method, expectedContainerIMP)
-        }
+            if let expectedContainerIMP = state.expectedContainerURLIMP,
+               let method = class_getInstanceMethod(
+                   FileManager.self,
+                   #selector(FileManager.containerURL(forSecurityApplicationGroupIdentifier:))
+               ),
+               method_getImplementation(method) != expectedContainerIMP {
+                method_setImplementation(method, expectedContainerIMP)
+            }
 
-        if let expectedDefaultsIMP = snapshot.defaultsIMP,
-           let method = class_getClassMethod(
-               UserDefaults.self,
-               #selector(getter: UserDefaults.standard)
-           ),
-           method_getImplementation(method) != expectedDefaultsIMP {
-            method_setImplementation(method, expectedDefaultsIMP)
+            if let expectedDefaultsIMP = state.expectedStandardDefaultsIMP,
+               let method = class_getClassMethod(
+                   UserDefaults.self,
+                   #selector(getter: UserDefaults.standard)
+               ),
+               method_getImplementation(method) != expectedDefaultsIMP {
+                method_setImplementation(method, expectedDefaultsIMP)
+            }
         }
     }
 

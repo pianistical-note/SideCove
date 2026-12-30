@@ -715,6 +715,45 @@ final class ContainerStore {
 
     // MARK: - Multi-Profile Data Container Management
 
+    /// Resolves (and creates on disk if missing) the data folder URL for an app's
+    /// active or specified data profile.
+    func resolveDataFolderURL(for appID: UUID, profileID: UUID? = nil) throws -> URL {
+        guard let app = apps.first(where: { $0.id == appID }) else {
+            throw ContainerError.appNotFound(appID)
+        }
+
+        if app.configuration.dataIsolationMode == .sharedHostDocuments {
+            guard let documentsURL = ContainerStorage.documentsURL else {
+                throw ContainerError.workspaceUnavailable
+            }
+            if !inMemoryOnly {
+                ContainerStorage.ensureDirectoryStructure()
+            }
+            return documentsURL
+        }
+
+        let profile: ContainerDataProfile
+        if let profileID {
+            guard let match = app.dataProfiles.first(where: { $0.id == profileID }) else {
+                throw ContainerError.dataProfileNotFound(profileID)
+            }
+            profile = match
+        } else if let active = app.activeDataProfile {
+            profile = active
+        } else {
+            profile = try createDataProfile(for: appID, name: "Default")
+        }
+
+        guard let rootURL = profile.rootURL else {
+            throw ContainerError.workspaceUnavailable
+        }
+
+        if !inMemoryOnly {
+            try ContainerStorage.ensureDataProfileSandbox(at: rootURL)
+        }
+        return rootURL
+    }
+
     @discardableResult
     func createDataProfile(for appID: UUID, name: String) throws -> ContainerDataProfile {
         guard let index = apps.firstIndex(where: { $0.id == appID }) else {
@@ -786,6 +825,35 @@ final class ContainerStore {
             apps[index].activeDataProfileID = apps[index].dataProfiles.first?.id
         }
         syncManifestToDisk(for: apps[index])
+    }
+
+    /// Clears volatile caches (`Library/Caches`, `Library/Saved Application State`, non-symlink `tmp`,
+    /// and App Group `Library/Caches`) for `appID` without touching logins, preferences, documents,
+    /// databases, cookies, or Keychain entries.
+    @discardableResult
+    func clearAppCaches(for appID: UUID) async throws -> Int64 {
+        guard let app = apps.first(where: { $0.id == appID }) else {
+            throw ContainerError.appNotFound(appID)
+        }
+        guard !inMemoryOnly else { return 0 }
+
+        let profileRoots = app.dataProfiles.compactMap(\.rootURL)
+        let appGroupIDs = app.appGroupIdentifiers
+        let reclaimedBytes: Int64 = await Task.detached(priority: .userInitiated) {
+            var total: Int64 = 0
+            for rootURL in profileRoots {
+                total += ContainerStorage.clearEphemeralCaches(at: rootURL)
+                try? ContainerStorage.ensureDataProfileSandbox(at: rootURL)
+            }
+            for groupID in appGroupIDs {
+                total += ContainerStorage.clearAppGroupCaches(groupIdentifier: groupID)
+                _ = try? ContainerStorage.ensureAppGroupSandbox(groupIdentifier: groupID)
+            }
+            return total
+        }.value
+
+        ContainerCrashGuard.resetFailureCount(for: appID)
+        return reclaimedBytes
     }
 
     // MARK: - Tweaks Management

@@ -175,6 +175,36 @@ struct ContainerView: View {
 
                                     Divider()
 
+                                    if app.configuration.dataIsolationMode == .strictContainer,
+                                       app.dataProfiles.count > 1 {
+                                        Menu {
+                                            ForEach(app.dataProfiles) { profile in
+                                                Button {
+                                                    openDataFolder(for: app, profileID: profile.id)
+                                                } label: {
+                                                    let isActive = app.activeDataProfile?.id == profile.id
+                                                    Label(profile.name, systemImage: isActive ? "checkmark" : "folder")
+                                                }
+                                            }
+                                        } label: {
+                                            Label("Open Data Folder", systemImage: "folder")
+                                        }
+                                    } else {
+                                        Button {
+                                            openDataFolder(for: app)
+                                        } label: {
+                                            Label("Open Data Folder", systemImage: "folder")
+                                        }
+                                    }
+
+                                    Button {
+                                        Task {
+                                            await clearCaches(for: app)
+                                        }
+                                    } label: {
+                                        Label("Clear Caches", systemImage: "sparkles")
+                                    }
+
                                     Button {
                                         iconExportTarget = .containerApp(app)
                                     } label: {
@@ -486,6 +516,55 @@ struct ContainerView: View {
                 title: "Patch Failed",
                 message: error.localizedDescription
             )
+        }
+    }
+
+    private func clearCaches(for app: ContainerAppRecord) async {
+        do {
+            let reclaimed = try await containerStore.clearAppCaches(for: app.id)
+            let message = reclaimed > 0
+                ? "Freed \(StorageFormatter.format(reclaimed)) of cached files for \(app.displayName). Your logins, preferences, and app data were preserved."
+                : "\(app.displayName) caches were cleared. Your logins, preferences, and app data were preserved."
+            containerStore.activeAlert = ContainerAlertMessage(
+                title: "Caches Cleared",
+                message: message
+            )
+        } catch {
+            containerStore.activeAlert = ContainerAlertMessage(
+                title: "Failed to Clear Caches",
+                message: error.localizedDescription
+            )
+        }
+    }
+
+    private func openDataFolder(for app: ContainerAppRecord, profileID: UUID? = nil) {
+        Task {
+            do {
+                let folderURL = try containerStore.resolveDataFolderURL(for: app.id, profileID: profileID)
+                guard let filesURL = ContainerStorage.filesAppURL(for: folderURL) else {
+                    containerStore.activeAlert = ContainerAlertMessage(
+                        title: "Unable to Open Folder",
+                        message: "Could not create a Files app link for \(app.displayName)'s data folder."
+                    )
+                    return
+                }
+
+                let opened = await UIApplication.shared.open(filesURL)
+                if !opened {
+                    let relativeLocation = app.configuration.dataIsolationMode == .sharedHostDocuments
+                        ? "On My iPhone/SideCove"
+                        : "On My iPhone/SideCove/Data/Application/\(folderURL.lastPathComponent)"
+                    containerStore.activeAlert = ContainerAlertMessage(
+                        title: "Files App Unavailable",
+                        message: "Could not open the Files app. You can find \(app.displayName)'s data in \(relativeLocation)."
+                    )
+                }
+            } catch {
+                containerStore.activeAlert = ContainerAlertMessage(
+                    title: "Unable to Open Folder",
+                    message: error.localizedDescription
+                )
+            }
         }
     }
 }

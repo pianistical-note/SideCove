@@ -190,6 +190,18 @@ nonisolated enum ContainerStorage {
         containerIconsURL?.appendingPathComponent("\(appID.uuidString).png")
     }
 
+    /// Builds a `shareddocuments://` URL that opens a directory inside SideCove's
+    /// exposed `Documents/` hierarchy directly in the iOS Files app.
+    static func filesAppURL(for directoryURL: URL) -> URL? {
+        let canonical = canonicalURL(for: directoryURL, isDirectory: true)
+        guard var components = URLComponents(url: canonical, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        components.scheme = "shareddocuments"
+        components.host = ""
+        return components.url
+    }
+
     // MARK: - Directory Bootstrapping
 
     /// Creates the `On My iPhone/SideCove` Container directory hierarchy if missing.
@@ -278,6 +290,105 @@ nonisolated enum ContainerStorage {
             withIntermediateDirectories: true
         )
         return groupRoot
+    }
+
+    /// Removes volatile caches (`Library/Caches`, `Library/Saved Application State`, and non-symlink `tmp`)
+    /// from a guest data profile without touching user data (`Documents`, `Library/Application Support`,
+    /// `Library/Preferences`, `Library/Cookies`, or Keychain).
+    ///
+    /// Clearing version-dependent caches during app updates prevents stale `NSCoding`/`NSKeyedArchiver`
+    /// disk caches (such as `IGObjectDiskStorage`) from crashing newer app versions on startup.
+    @discardableResult
+    static func clearEphemeralCaches(
+        at profileRootURL: URL,
+        fileManager: FileManager = .default
+    ) -> Int64 {
+        var reclaimedBytes: Int64 = 0
+        let clearableSubpaths = [
+            "Library/Caches",
+            "Library/Saved Application State"
+        ]
+        for subpath in clearableSubpaths {
+            let dirURL = profileRootURL.appendingPathComponent(subpath, isDirectory: true)
+            reclaimedBytes += clearDirectoryContents(at: dirURL, recreate: true, fileManager: fileManager)
+        }
+
+        // Only clear `tmp` when it is a real directory — never follow symlinks to SideCove's host TMPDIR.
+        let tmpURL = profileRootURL.appendingPathComponent("tmp", isDirectory: true)
+        var st = stat()
+        if lstat(tmpURL.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR {
+            reclaimedBytes += clearDirectoryContents(at: tmpURL, recreate: true, fileManager: fileManager)
+        }
+
+        return reclaimedBytes
+    }
+
+    /// Removes volatile `Library/Caches` contents from an isolated App Group container while preserving
+    /// its preferences and all other persistent App Group data.
+    @discardableResult
+    static func clearAppGroupCaches(
+        groupIdentifier: String,
+        fileManager: FileManager = .default
+    ) -> Int64 {
+        guard let groupRoot = appGroupContainerURL(groupIdentifier: groupIdentifier) else {
+            return 0
+        }
+        let cachesURL = groupRoot.appendingPathComponent("Library/Caches", isDirectory: true)
+        return clearDirectoryContents(at: cachesURL, recreate: true, fileManager: fileManager)
+    }
+
+    private static func clearDirectoryContents(
+        at directoryURL: URL,
+        recreate: Bool,
+        fileManager: FileManager
+    ) -> Int64 {
+        var st = stat()
+        guard lstat(directoryURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            if recreate {
+                try? fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            }
+            return 0
+        }
+
+        let children = (try? fileManager.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: nil,
+            options: []
+        )) ?? []
+
+        var reclaimedBytes: Int64 = 0
+        for child in children {
+            reclaimedBytes += directoryAllocatedSize(at: child, fileManager: fileManager)
+            try? fileManager.removeItem(at: child)
+        }
+        if recreate {
+            try? fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        }
+        return reclaimedBytes
+    }
+
+    private static func directoryAllocatedSize(at url: URL, fileManager: FileManager) -> Int64 {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return 0 }
+        if (st.st_mode & S_IFMT) != S_IFDIR {
+            return Int64(st.st_size)
+        }
+        guard let enumerator = fileManager.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: []
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            if let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               values.isRegularFile == true,
+               let size = values.fileSize {
+                total += Int64(size)
+            }
+        }
+        return total
     }
 
     /// Restores SideCove's real `Library/Cookies` directory if a previous guest WebKit session
